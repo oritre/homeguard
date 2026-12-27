@@ -8,7 +8,10 @@ Add-Type -Namespace HG -Name U -MemberDefinition @'
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
 '@
 [HG.U]::SetProcessDPIAware() | Out-Null
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, UIAutomationClientsideProviders
+# From PowerShell these aren't found by themselves, and without them old-style text fields and buttons are bare panes
+$classic = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq 'UIAutomationClientsideProviders' }
+[System.Windows.Automation.ClientSettings]::RegisterClientSideProviderAssembly($classic.GetName())
 $A = [System.Windows.Automation.AutomationElement]
 $V = [System.Windows.Automation.ValuePattern]
 
@@ -23,7 +26,7 @@ $visible = New-Object System.Windows.Automation.PropertyCondition($A::IsOffscree
 $control = New-Object System.Windows.Automation.PropertyCondition($A::IsControlElementProperty, $true)
 $cond = New-Object System.Windows.Automation.AndCondition($visible, $control)
 
-function Read-Items($from, $scope, $max, $cond, $within) {
+function Read-Items($from, $scope, $max) {
     $scoped = $req.Activate()
     try { $found = $from.FindAll($scope, $cond) } finally { $scoped.Dispose() }
     $n = 0
@@ -31,7 +34,6 @@ function Read-Items($from, $scope, $max, $cond, $within) {
         $c = $e.Cached
         $r = $c.BoundingRectangle
         if ($r.IsEmpty -or $r.Width -lt 2 -or $r.Height -lt 2) { continue }
-        if ($within -and -not $within.Contains($r.X + $r.Width / 2, $r.Y + $r.Height / 2)) { continue }
         $type = $c.ControlType.ProgrammaticName -replace '^ControlType\.', ''
         $value = $e.GetCachedPropertyValue($V::ValueProperty, $true)
         $value = if ($c.IsPassword -or $value -isnot [string]) { '' } else { $value }
@@ -50,12 +52,8 @@ function Read-Items($from, $scope, $max, $cond, $within) {
 }
 
 $scope = [System.Windows.Automation.TreeScope]
-$items = @(Read-Items $root $scope::Descendants 200 $cond $null)
-if (-not $items) {
-    # Behind the HomeGuard lock screen Windows calls everything "offscreen": go by the places instead.
-    $items = @(Read-Items $root $scope::Descendants 200 $control $root.Current.BoundingRectangle)
-}
-$windows = @(Read-Items $A::RootElement $scope::Children 25 $control $null)
+$items = @(Read-Items $root $scope::Descendants 200)
+$windows = @(Read-Items $A::RootElement $scope::Children 25)
 $res = [ordered]@{ items = $items; windows = $windows }
 $dbg = @($root.FindAll($scope::Subtree, [System.Windows.Automation.Condition]::TrueCondition) | Select-Object -First 12 | ForEach-Object {
     "$($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)' $($_.Current.ClassName) [$($_.Current.BoundingRectangle)] off=$($_.Current.IsOffscreen) ctl=$($_.Current.IsControlElement)" })
