@@ -172,6 +172,20 @@ def main():
     def names(res=None):
         return [i["name"] for i in (res or look())["items"]]
 
+    def still():
+        """The texts behind the cover once they stopped changing, without the clock and the signs next to it."""
+        def now():
+            return [n for n in names() if not re.fullmatch(r"\d{1,2}:\d\d", n)
+                    and not re.search(r"signal|bars\.|charging|^VPN on|^Internet", n)]
+        last, end = now(), time.time() + 15
+        while time.time() < end:
+            time.sleep(1)
+            again = now()
+            if again == last:
+                return again
+            last = again
+        raise Fail("the texts keep changing")
+
     def item(part, res=None):
         res = res or look()
         hit = [i for i in res["items"] if part.lower() in i["name"].lower()]
@@ -336,12 +350,14 @@ def main():
         if monitor("3-cover-settings")["lock"] < 0.8:
             raise Fail("the settings are visible")
         # Whoever holds the tablet touches the place of a button behind the cover, swipes, and presses keys.
-        before = names()
+        before = still()
         i, (w, h) = item("isplay"), m["size"]
         sh(f"input tap {i['x']} {i['y']}; input swipe {w // 2} {h * 3 // 4} {w // 2} {h // 4} 200")
         time.sleep(1.5)
-        if names() != before:
-            raise Fail(f"a touch got through: {names()}")
+        after = still()
+        if after != before:
+            raise Fail(f"a touch got through: {set(before) ^ set(after) or 'another order'}")
+        before = names()
         press("isplay")  # and Claude's press does work
         until("the page to change", lambda: names() != before, 10)
         page = names()
