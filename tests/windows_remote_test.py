@@ -5,7 +5,6 @@
 Starts the real server (with a pretend Telegram), the real lock screen, and the agent's remote-control part as
 SYSTEM. The agent's firewall, DNS and account changes are left out: they would cut the machine off.
 """
-import base64
 import ctypes
 import json
 import os
@@ -96,7 +95,7 @@ def main():
     def do(action, **body):
         started = time.time()
         res = chat("do", action=action, **body)
-        shown = {k: v for k, v in res.items() if k not in ("items", "windows", "debug", "image_url", "seconds_left")}
+        shown = {k: v for k, v in res.items() if k not in ("items", "windows", "image_url", "seconds_left")}
         line = f"   {action} {body} -> {json.dumps(shown, ensure_ascii=False)}"
         if line != last_line[0]:  # not every try while waiting
             print(line, f"({time.time() - started:.1f}s)", flush=True)
@@ -122,8 +121,6 @@ def main():
             data = r.read()
         with open(os.path.join(SHOTS, name + ".png"), "wb") as f:
             f.write(data)
-        if name in ("3-typed", "5-windows-after-space"):  # the log is easier to reach than the artifact
-            print(f"IMAGE {name} " + base64.b64encode(data).decode())
 
     def pixel_share(name):
         """How much of a saved screenshot has the lock screen's color."""
@@ -196,7 +193,7 @@ def main():
             res = good(do("screen"))
             shot("2-behind", res)
             assert res["showing"] == "desktop", res
-            print("  ", json.dumps([res["items"], res.get("debug")], ensure_ascii=False)[:2500])
+            print("  ", json.dumps(res["items"], ensure_ascii=False)[:1200])
             return next((i for i in res["items"] if i["type"] in ("Edit", "Document")), None)
         edit = until("notepad's text field", text_field, 6)
         good(do("click", x=edit["x"], y=edit["y"]))

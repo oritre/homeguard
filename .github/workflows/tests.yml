@@ -26,15 +26,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: PROBE
-        shell: powershell
-        run: |
-          Start-Process notepad; Start-Sleep 4
-          powershell -NoProfile -ExecutionPolicy Bypass -File agent/screen-text.ps1 -Out $pwd\o.json
-          Get-Content o.json -Encoding UTF8
-          Add-Type -AssemblyName UIAutomationClientsideProviders
-          ([AppDomain]::CurrentDomain.GetAssemblies() | ? { $_.GetName().Name -like 'UIAutomationClientsideP*' }).GetExportedTypes() | % { $_.FullName; $_.GetMembers('Public,Static') | % { "$_" } }
-          Stop-Process -Name notepad
       - name: Remote control on a real desktop
         run: python tests/windows_remote_test.py
       - uses: actions/upload-artifact@v4
