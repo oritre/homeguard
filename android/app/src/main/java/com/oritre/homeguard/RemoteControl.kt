@@ -76,6 +76,9 @@ class RemoteControl(private val svc: GuardService, private val control: String) 
         }.also { it.isDaemon = true; it.start() }
     }
 
+    /** The server says it is over, or another one is on. Doesn't wait for a command that is stuck. */
+    fun leave() { over = true }
+
     /** Someone next to the device pressed stop. */
     fun stop() {
         if (over) return
@@ -144,6 +147,7 @@ class RemoteControl(private val svc: GuardService, private val control: String) 
         val rs = RemoteService.instance
             ?: throw RemoteError("השליטה מרחוק כבויה בטאבלט. צריך להפעיל את 'HomeGuard: שליטה מרחוק' בהגדרות הנגישות")
         wakeScreen()
+        rs.startCommand()
         val x = c.optInt("x")
         val y = c.optInt("y")
         when (action) {

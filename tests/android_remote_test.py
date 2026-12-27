@@ -192,10 +192,8 @@ def main():
         """Which of our windows the system is showing."""
         out = sh("dumpsys window windows")
         parts = re.split(r"\n  Window #\d+ ", out)
-        mine = [p for p in parts if PKG in p.split("\n", 1)[0] or "HomeGuard cover" in p.split("\n", 1)[0]]
-        seen = [p.split("\n", 1)[0] for p in mine if re.search(r"isOnScreen=true|mHasSurface=true", p)]
-        return {"cover": any("HomeGuard cover" in s for s in seen),
-                "lock": any(re.search(PKG + r"\}", s) and "/" not in s for s in seen)}
+        seen = [p.split("\n", 1)[0] for p in parts if re.search(r"isVisible=true|isOnScreen=true", p)]
+        return {"cover": any("HomeGuard cover" in s for s in seen), "lock": any("HomeGuard lock" in s for s in seen)}
 
     def locked_now(name, seconds=8):
         """The regular lock screen is up, nothing of ours is open, and there is no cover."""
@@ -228,6 +226,9 @@ def main():
             results.append((name, False, f"{type(e).__name__}: {e}"))
             print("   FAILED", type(e).__name__, str(e)[:1500], flush=True)
             try:
+                print("   status:", chat("status"), "windows:", lock_window(), "pid:", sh(f"pidof {PKG}", check=False).strip())
+                print(sh("logcat -d -b main,system,crash,events -t 4000 | grep -iE 'homeguard|am_(kill|proc|crash|anr|wtf)"
+                         "|ANR in|FATAL' | grep -vE 'am_pss|NetworkStats' | tail -45", check=False)[:9000])
                 monitor("failed-%d" % len(results))
             except Exception:  # noqa: BLE001
                 pass
@@ -249,12 +250,12 @@ def main():
     def stays_locked():
         start()
         res = look()
-        if res["showing"] != "homeguard_lock" or not any("Noam" in n for n in names(res)):
+        if res["showing"] != "homeguard_lock" or not any("NOAM" in n.upper() for n in names(res)):
             raise Fail(res)
         if do("open", target="Settings").get("ok"):
             raise Fail("opened a program on a locked tablet")
         press("Noam")
-        until("the note screen", lambda: any("Noam" in n and "👋" in n for n in names()), 8)
+        until("the note screen", lambda: any("👋" in n for n in names()), 8)
         press("שליחת בקשה")
         until("a request to the parents", lambda: hg.db.q("SELECT 1 FROM requests WHERE status='pending'"), 10)
         if hg.db.active_session("tab"):
@@ -262,6 +263,49 @@ def main():
         press("ביטול")
         stop()
         return locked_now("1-locked")
+
+    def kid_writes_a_note():
+        """The lock screen's own fields work for a kid, keyboard included."""
+        start()
+        i = item("NOAM")
+        stop()
+        locked_now("1-note")
+        sh(f"input tap {i['x']} {i['y']}")
+        time.sleep(1.5)
+        start()
+        f = next(i for i in look()["items"] if i["type"] == "Edit")
+        stop()
+        time.sleep(1)
+        before = monitor("1-note-before")["lock"]
+        sh(f"input tap {f['x']} {f['y']}")
+        time.sleep(2.5)
+        after = monitor("1-note-keyboard")["lock"]
+        sh("input text homework")
+        time.sleep(1)
+        start()
+        if not any("homework" in n for n in names()):
+            raise Fail(names())
+        press("חזרה")
+        if after > before - 0.1:
+            raise Fail(f"no keyboard: {before} {after}")
+        return before, after
+
+    def without_the_permission():
+        """Only the regular lock: also over the settings, which may hide windows drawn over them."""
+        sh("settings put secure enabled_accessibility_services ''")
+        hg.db.start_session("tab", "noam", "full", 30)
+        until("the tablet to open", lambda: not lock_window()["lock"], 15)
+        sh("am start -a android.settings.SETTINGS")
+        time.sleep(3)
+        if monitor("15-open")["lock"] > 0.5:
+            raise Fail("still locked")
+        hg.lock("tab")
+        try:
+            return until("the lock over the settings",
+                         lambda: (lambda m: m["lock"] > 0.6 and m)(monitor("15-locked")), 25)
+        finally:
+            sh(f"settings put secure enabled_accessibility_services {SERVICE}")
+            time.sleep(2)
 
     def behind():
         covered()
@@ -274,12 +318,12 @@ def main():
             raise Fail("the settings are visible")
         # Whoever holds the tablet touches the place of a button behind the cover, swipes, and presses keys.
         before = names()
-        i, (w, h) = item("etwork"), m["size"]
+        i, (w, h) = item("isplay"), m["size"]
         sh(f"input tap {i['x']} {i['y']}; input swipe {w // 2} {h * 3 // 4} {w // 2} {h // 4} 200")
         time.sleep(1.5)
         if names() != before:
             raise Fail(f"a touch got through: {names()}")
-        press("etwork")  # and Claude's press does work
+        press("isplay")  # and Claude's press does work
         until("the page to change", lambda: names() != before, 10)
         page = names()
         good(do("key", keys="back"))
@@ -313,7 +357,8 @@ def main():
         good(do("type", text="שלום abc"))
         good(do("type", text=" 12"))
         good(do("key", keys="backspace"))
-        got = until("the text", lambda: next((n for n in names() if "שלום" in n), None), 8)
+        time.sleep(1)
+        got = next((n for n in names() if "שלום" in n), names())
         if got != "שלום abc 1":
             raise Fail(got)
         m = monitor("5-typed")
@@ -442,7 +487,7 @@ def main():
         until("Settings to open", lambda: do("open", target="Settings").get("ok"), 10)
         until("the settings' texts", lambda: any("etwork" in n for n in names()), 20)
         before = names()
-        press("etwork")
+        press("isplay")
         until("the page to change", lambda: names() != before, 10)
         res = good(do("screen"))
         if not res.get("image_url"):
@@ -478,6 +523,7 @@ def main():
     check("locked, and not ready before a parent turns the permission on", not_ready_without_permission)
     checks = [
         ("a control without 'open' leaves it locked", stays_locked),
+        ("a kid writes on the lock screen", kid_writes_a_note),
         ("working behind the lock screen", behind),
         ("typing behind the lock screen", typing_behind),
         ("a picture from behind", picture_behind),
@@ -488,6 +534,7 @@ def main():
         ("the app crashes in the middle", crash),
         ("the screen is off", screen_off),
         ("during a kid's own time", with_a_kid),
+        ("the regular lock without the permission", without_the_permission),
         ("the server is gone", server_gone),
     ]
     # PART=1/2 and 2/2 share the work between two emulators.

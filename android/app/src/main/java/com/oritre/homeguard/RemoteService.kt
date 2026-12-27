@@ -209,9 +209,15 @@ class RemoteService : AccessibilityService() {
     }
 
     // --------------------------------------------------------------- reading
-    /** The windows from the top one down, without our own cover and banner. */
-    private fun shownWindows(): List<AccessibilityWindowInfo> =
-        windows.filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }.sortedByDescending { it.layer }
+    /** The windows from the top one down, without our own cover and banner. Locked: only the lock screen. */
+    private fun shownWindows(): List<AccessibilityWindowInfo> {
+        val all = windows.sortedByDescending { it.layer }
+        if (GuardService.instance?.lockShown() == true) {
+            val lock = all.filter { it.title?.toString() == LockOverlay.TITLE }
+            if (lock.isNotEmpty()) return lock
+        }
+        return all.filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY }
+    }
 
     private fun front(): AccessibilityWindowInfo? {
         val list = shownWindows()
@@ -219,7 +225,16 @@ class RemoteService : AccessibilityService() {
             ?: list.firstOrNull()
     }
 
-    private fun children(n: AccessibilityNodeInfo) = (0 until n.childCount).mapNotNull { n.getChild(it) }
+    /** A stuck app takes seconds to not answer each question about its window: give up on it as a whole. */
+    @Volatile private var deadline = Long.MAX_VALUE
+
+    fun startCommand() { deadline = SystemClock.elapsedRealtime() + 10_000 }
+
+    private fun inTime() {
+        if (SystemClock.elapsedRealtime() > deadline) throw RemoteError("האפליקציה שעל המסך לא עונה (תקועה?)")
+    }
+
+    private fun children(n: AccessibilityNodeInfo) = (0 until n.childCount).mapNotNull { inTime(); n.getChild(it) }
 
     private fun screenSize() = Point().also { @Suppress("DEPRECATION") wm.defaultDisplay.getRealSize(it) }
 
@@ -237,8 +252,13 @@ class RemoteService : AccessibilityService() {
         if (coverShown) notes += "מי שליד הטאבלט רואה רק את מסך הנעילה"
         val items = JSONArray()
         val area = Rect(0, 0, size.x, size.y)
-        for (w in shownWindows()) {
-            w.root?.let { collect(it, area, items, 0) }
+        try {
+            for (w in shownWindows()) {
+                inTime()
+                w.root?.let { collect(it, area, items, 0) }
+            }
+        } catch (e: RemoteError) {
+            notes += e.message ?: ""
         }
         out.put("items", items)
         if (items.length() >= MAX_ITEMS) out.put("more", true)

@@ -160,6 +160,7 @@ class GuardService : Service() {
     private fun followRemote(st: JSONObject) {
         val id = st.optString("remote")
         val now = remote
+        if (now != null && !now.over && now.id != id) now.leave()
         if (id.isEmpty() || prefs.remoteKey.isEmpty()) return
         if (now != null && (!now.over || (now.id == id && now.stopped))) return
         remote = RemoteControl(this, id).also { it.start() }
@@ -194,7 +195,9 @@ class GuardService : Service() {
         }
         apply()
         reportApps()
-        val lockShown = (overlay?.visible == true && canDrawOverlay()) || SystemClock.elapsedRealtime() <= hiddenUntil ||
+        if (RemoteService.instance == null && (session() == null || vpnRevoked) &&
+            SystemClock.elapsedRealtime() > hiddenUntil) AppControl.leaveHider(this, LockWatch.front(this))
+        val lockShown = (overlay?.visible == true && (canDrawOverlay() || RemoteService.instance != null)) || SystemClock.elapsedRealtime() <= hiddenUntil ||
             RemoteService.instance?.coverShown == true
         LockWatch.check(this, session() == null || vpnRevoked || covered(), lockShown)
     }

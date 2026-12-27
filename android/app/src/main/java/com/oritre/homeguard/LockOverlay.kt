@@ -18,7 +18,11 @@ import org.json.JSONObject
 
 /** Full-screen lock drawn above every app until a parent approves in Telegram. */
 class LockOverlay(private val svc: GuardService) {
-    private val wm = svc.getSystemService(WindowManager::class.java)
+    /** The accessibility service that holds the window, or null for a regular "draw over apps" window. */
+    private var host: RemoteService? = null
+    private var wm = svc.getSystemService(WindowManager::class.java)
+    companion object { const val TITLE = "HomeGuard lock" }
+
     private val main = Handler(Looper.getMainLooper())
     private val root = ScrollView(svc)
     private val box = LinearLayout(svc)
@@ -55,18 +59,25 @@ class LockOverlay(private val svc: GuardService) {
     }
 
     fun show() {
-        if (!svc.canDrawOverlay()) return
+        // With the remote control's permission the lock is a window that no app can hide. Without it, Android 12+
+        // lets some screens (its own settings) hide every window drawn over them, ours too: see AppControl.leaveHider.
+        val rs = RemoteService.instance
+        if (rs == null && !svc.canDrawOverlay()) return
         if (svc.vpnRevoked && screen != Screen.PROTECTION_OFF) go(Screen.PROTECTION_OFF)
         if (!svc.vpnRevoked && screen == Screen.PROTECTION_OFF) go(Screen.LOGIN)
-        if (shown && root.isAttachedToWindow) return
-        if (shown) { try { wm.removeView(root) } catch (_: Exception) {} }
+        if (shown && root.isAttachedToWindow && host === rs) return
+        if (shown) { try { wm.removeViewImmediate(root) } catch (_: Exception) {} }
         shown = false
+        host = rs
+        wm = (rs ?: svc).getSystemService(WindowManager::class.java)
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            if (rs != null) WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            else WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
             PixelFormat.OPAQUE)
+        lp.title = TITLE
         lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         try {
             wm.addView(root, lp)
