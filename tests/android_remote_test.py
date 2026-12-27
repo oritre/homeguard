@@ -476,18 +476,24 @@ def main():
             sh("svc wifi enable; svc data enable")
 
     check("locked, and not ready before a parent turns the permission on", not_ready_without_permission)
-    check("a control without 'open' leaves it locked", stays_locked)
-    check("working behind the lock screen", behind)
-    check("typing behind the lock screen", typing_behind)
-    check("a picture from behind", picture_behind)
-    check("the tablet's own buttons and edges", buttons_behind)
-    check("the end of a control is a real lock", ends_locked)
-    check("the stop button on the tablet", stop_on_the_cover)
-    check("the permission is taken away in the middle", permission_taken)
-    check("the app crashes in the middle", crash)
-    check("the screen is off", screen_off)
-    check("during a kid's own time", with_a_kid)
-    check("the server is gone", server_gone)
+    checks = [
+        ("a control without 'open' leaves it locked", stays_locked),
+        ("working behind the lock screen", behind),
+        ("typing behind the lock screen", typing_behind),
+        ("a picture from behind", picture_behind),
+        ("the tablet's own buttons and edges", buttons_behind),
+        ("the end of a control is a real lock", ends_locked),
+        ("the stop button on the tablet", stop_on_the_cover),
+        ("the permission is taken away in the middle", permission_taken),
+        ("the app crashes in the middle", crash),
+        ("the screen is off", screen_off),
+        ("during a kid's own time", with_a_kid),
+        ("the server is gone", server_gone),
+    ]
+    # PART=1/2 and 2/2 share the work between two emulators.
+    part, parts = map(int, os.environ.get("PART", "1/1").split("/"))
+    for name, fn in checks[(part - 1) * len(checks) // parts:part * len(checks) // parts]:
+        check(name, fn)
 
     print("\n==== summary, API", sdk)
     for name, ok, why in results:
