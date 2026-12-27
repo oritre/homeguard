@@ -10,8 +10,11 @@ Add-Type -Namespace HG -Name U -MemberDefinition @'
 [HG.U]::SetProcessDPIAware() | Out-Null
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, UIAutomationClientsideProviders
 # From PowerShell these aren't found by themselves, and without them old-style text fields and buttons are bare panes
-$classic = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq 'UIAutomationClientsideProviders' }
-[System.Windows.Automation.ClientSettings]::RegisterClientSideProviderAssembly($classic.GetName())
+$note = ''
+try {
+    $table = [UIAutomationClientsideProviders.UIAutomationClientSideProviders]::ClientSideProviderDescriptionTable
+    [System.Windows.Automation.ClientSettings]::RegisterClientSideProviders($table)
+} catch { $note = [string]$_ }  # newer programs are read without them
 $A = [System.Windows.Automation.AutomationElement]
 $V = [System.Windows.Automation.ValuePattern]
 
@@ -57,6 +60,6 @@ $windows = @(Read-Items $A::RootElement $scope::Children 25)
 $res = [ordered]@{ items = $items; windows = $windows }
 $dbg = @($root.FindAll($scope::Subtree, [System.Windows.Automation.Condition]::TrueCondition) | Select-Object -First 12 | ForEach-Object {
     "$($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)' $($_.Current.ClassName) [$($_.Current.BoundingRectangle)] off=$($_.Current.IsOffscreen) ctl=$($_.Current.IsControlElement)" })
-$res.debug = $dbg
+$res.debug = $dbg + $note
 if ($items.Count -ge 200) { $res.more = $true }
 [IO.File]::WriteAllText($Out, ($res | ConvertTo-Json -Depth 4 -Compress), (New-Object Text.UTF8Encoding $false))
