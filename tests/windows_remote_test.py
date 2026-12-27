@@ -96,7 +96,7 @@ def main():
     def do(action, **body):
         started = time.time()
         res = chat("do", action=action, **body)
-        shown = {k: v for k, v in res.items() if k not in ("items", "windows")}
+        shown = {k: v for k, v in res.items() if k not in ("items", "windows", "debug", "image_url", "seconds_left")}
         line = f"   {action} {body} -> {json.dumps(shown, ensure_ascii=False)}"
         if line != last_line[0]:  # not every try while waiting
             print(line, f"({time.time() - started:.1f}s)", flush=True)
@@ -196,9 +196,9 @@ def main():
             res = good(do("screen"))
             shot("2-behind", res)
             assert res["showing"] == "desktop", res
-            print("  ", json.dumps(res["items"], ensure_ascii=False)[:1200])
+            print("  ", json.dumps([res["items"], res.get("debug")], ensure_ascii=False)[:2500])
             return next((i for i in res["items"] if i["type"] in ("Edit", "Document")), None)
-        edit = until("notepad's text field", text_field)
+        edit = until("notepad's text field", text_field, 6)
         good(do("click", x=edit["x"], y=edit["y"]))
         good(do("type", text="shalom שלום 123"))
         time.sleep(1)

@@ -2,8 +2,10 @@
 
 How a control session goes, and what keeps it closed to everybody else:
 - Someone holding an admin token asks to start (POST /admin/api/remote). Nothing happens on the PC yet.
-- The main parent gets a Telegram card and taps "approve". That tap is the only way to start: no API call,
-  web page or agent token can do it.
+- The main parent gets a Telegram card and taps "approve". Or, once and for all, the main parent sends the bot
+  "/remote auto on": then requests with a script token (the way Claude comes in) start at once, with a Telegram
+  notice and a stop button. Only that chat can turn it on: no API call, web page or agent token can, and a
+  request from the web page still needs the tap.
 - The PC's agent hears about the session, and its helper asks for commands (outgoing calls only: no port
   is opened on the PC). Commands and answers are signed with a key that only this server and that PC hold,
   so the agent token alone can neither read commands nor fake them.
@@ -164,7 +166,10 @@ class RemoteControl:
         return self.db.setting(f"remote_key:{pc}")
 
     # --------------------------------------------------------------- the chat
-    def handle(self, body: dict) -> dict:
+    def auto(self) -> bool:
+        return self.db.setting("remote_auto", "0") == "1"
+
+    def handle(self, body: dict, by_token: bool = False) -> dict:
         """POST /admin/api/remote: op = start | status | do | stop."""
         op, pc = str(body.get("op", "")), str(body.get("pc", "")).strip()
         try:
@@ -173,7 +178,7 @@ class RemoteControl:
             if not pc:
                 raise ValueError("צריך לציין מחשב (pc)")
             if op == "start":
-                return self.request(pc, body)
+                return self.request(pc, body, by_token)
             if op == "stop":
                 return {"ok": True, "stopped": self.stop(pc, "נעצר מהשיחה")}
             if op == "do":
@@ -182,7 +187,7 @@ class RemoteControl:
         except ValueError as e:
             return {"ok": False, "error": str(e)}
 
-    def request(self, pc: str, body: dict) -> dict:
+    def request(self, pc: str, body: dict, by_token: bool = False) -> dict:
         minutes = _number(body.get("minutes") or DEFAULT_MINUTES, 1, MAX_MINUTES, "minutes")
         open_mode = str(body.get("open") or "")
         if open_mode not in ("", "allowlist", "full", "offline"):
@@ -201,6 +206,9 @@ class RemoteControl:
                 return self._describe(old) | {"note": "כבר יש בקשה או שליטה פעילה במחשב הזה"}
             c = Control(pc, minutes, open_mode, why)
             self.controls[pc] = c
+            if by_token and self.auto():
+                self._activate(c, "אישור קבוע")
+                return self._describe(c)
         text = (f"🕹 Claude מבקש לשלוט במחשב '{pc}' ל-{minutes} דקות" + (f"\n💬 {why}" if why else "") + "\n"
                 + self._now_on(pc) + "\n"
                 + (f"🛡️ אם המחשב נעול: עבודה מאחורי מסך הנעילה ({self.hg.mode_name(open_mode)}). מי שליד המחשב "
@@ -326,6 +334,11 @@ class RemoteControl:
                 return "כבר טופל"
             if chat != self.hg.owner():
                 return f"שליטה מרחוק מאשר/ת רק {self.hg.parent_name(self.hg.owner())}"
+            self._activate(c, who)
+        return "אושר"
+
+    def _activate(self, c: Control, who: str) -> None:
+        with self.cond:
             now = time.time()
             c.ends = now + c.minutes * 60
             opened = False
@@ -337,11 +350,17 @@ class RemoteControl:
                     opened = True
             c.status, c.last_command, c.last_poll = ACTIVE, now, now
             self.cond.notify_all()
-        self.hg.edit_all(c.messages, f"🕹 שליטה מרחוק במחשב '{c.pc}' ל-{c.minutes} דקות · אושר ע\"י {who}"
-                         + ("\n🛡️ מאחורי מסך הנעילה" if opened else ""))
-        self.hg.notify(f"🕹 Claude שולט עכשיו במחשב '{c.pc}'",
-                       [[{"text": "🛑 לעצור עכשיו", "callback_data": f"rc:stop:{c.id}"}]], chats=[self.hg.owner()])
-        return "אושר"
+        # Telegram may be slow: don't hold up the chat or the PC.
+        threading.Thread(target=self._announce, args=(c, who, opened), daemon=True).start()
+
+    def _announce(self, c: Control, who: str, opened: bool) -> None:
+        try:
+            self.hg.edit_all(c.messages, f"🕹 שליטה מרחוק במחשב '{c.pc}' ל-{c.minutes} דקות · אושר ע\"י {who}")
+            self.hg.notify(f"🕹 Claude שולט עכשיו במחשב '{c.pc}', עד {c.minutes} דקות"
+                           + (f"\n💬 {c.why}" if c.why else "") + ("\n🛡️ מאחורי מסך הנעילה" if opened else ""),
+                           [[{"text": "🛑 לעצור עכשיו", "callback_data": f"rc:stop:{c.id}"}]], chats=[self.hg.owner()])
+        except Exception:
+            log.exception("announcing a remote control failed")
 
     # --------------------------------------------------------------- endings
     def _current(self, pc: str) -> Control | None:

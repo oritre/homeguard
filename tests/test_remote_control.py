@@ -161,6 +161,32 @@ class Approval(Base):
         self.db.x("UPDATE pcs SET last_seen=0 WHERE name='pc1'")
         self.assertFalse(self.chat(op="start")["ok"])
 
+    def say(self, text, chat=OWNER):
+        self.hg.handle_update({"message": {"chat": {"id": chat}, "from": {"first_name": "P"}, "text": text}})
+
+    def test_standing_approval_only_by_the_owner_and_only_for_tokens(self):
+        for chat in (OTHER, 999):
+            self.say("/remote auto on", chat)
+        self.chat(op="auto", value="on")
+        self.assertEqual(self.chat(op="start")["status"], "waiting")
+        self.tap("no")
+        self.say("/remote auto on")
+        cookie = self.hg.web.new_token("browser", 3600, kind="browser")
+        _, res = self.request("/admin/api/remote", {"op": "start", "pc": "pc1"},
+                              {"Cookie": f"hg_admin={cookie}", "X-HG": "1"})
+        self.assertEqual(json.loads(res)["status"], "waiting")
+        self.tap("no")
+        self.assertEqual(self.chat(op="start", open="full")["status"], "active")
+        self.assertTrue(self.session()["covered"])
+        deadline = time.time() + 5
+        while time.time() < deadline and "שולט עכשיו" not in self.tg.sent()[-1]["text"]:
+            time.sleep(0.05)
+        self.assertIn("rc:stop:", json.dumps(self.tg.sent()[-1]["reply_markup"]))
+        self.tap("stop")
+        self.assertIsNone(self.session())
+        self.say("/remote auto off")
+        self.assertEqual(self.chat(op="start")["status"], "waiting")
+
     def test_needs_an_admin_token(self):
         for headers in ({}, {"X-HG": "1"}, {"X-HG": "1", "X-Agent-Token": "t"},
                         {"X-HG": "1", "Authorization": "Bearer t"}):

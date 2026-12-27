@@ -57,5 +57,8 @@ if (-not $items) {
 }
 $windows = @(Read-Items $A::RootElement $scope::Children 25 $control $null)
 $res = [ordered]@{ items = $items; windows = $windows }
+$dbg = @($root.FindAll($scope::Subtree, [System.Windows.Automation.Condition]::TrueCondition) | Select-Object -First 12 | ForEach-Object {
+    "$($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)' $($_.Current.ClassName) [$($_.Current.BoundingRectangle)] off=$($_.Current.IsOffscreen) ctl=$($_.Current.IsControlElement)" })
+$res.debug = $dbg
 if ($items.Count -ge 200) { $res.more = $true }
 [IO.File]::WriteAllText($Out, ($res | ConvertTo-Json -Depth 4 -Compress), (New-Object Text.UTF8Encoding $false))

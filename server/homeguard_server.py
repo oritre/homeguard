@@ -1662,13 +1662,19 @@ class HomeGuard:
             stopped = [p["name"] for p in self.db.q("SELECT name FROM pcs")
                        if self.remote.stop(p["name"], "נעצר מהבוט")]
             return "🛑 נעצר: " + ", ".join(stopped) if stopped else "אין שליטה מרחוק פעילה."
+        if word == "auto" and pc.strip() in ("on", "off"):
+            on = pc.strip() == "on"
+            self.db.set_setting("remote_auto", "1" if on else "0")
+            return ("🕹 מעכשיו שליטה שמבקשים דרך Claude מתחילה מיד, בלי ✅. תגיע הודעה עם כפתור עצירה.\n"
+                    "לביטול: /remote auto off" if on else "🕹 מעכשיו כל שליטה מחכה ל-✅ שלך כאן.")
         if word == "reset" and pc.strip():
             self.remote.unpair(pc.strip())
             return f"המפתח של '{pc.strip()}' אופס. המחשב יקבל מפתח חדש תוך כמה דקות."
         st = self.remote.status("")
         ready = ", ".join(st["ready_pcs"]) or "אין עדיין"
         return (f"🕹 שליטה מרחוק\nמחשבים מוכנים: {ready}\n"
-                "כל שליטה מתחילה רק אחרי לחיצה שלך על ✅ כאן.\n"
+                + ("שליטה דרך Claude מתחילה מיד, בלי ✅ (/remote auto off לביטול)\n" if self.remote.auto() else
+                   "כל שליטה מתחילה רק אחרי לחיצה שלך על ✅ כאן (/remote auto on: בלי לשאול)\n") +
                 "/remote stop – לעצור מיד\n/remote reset <מחשב> – מפתח חדש, אחרי התקנה מחדש של המחשב")
 
     # ---- learning goals from the לימודים app (see learning_goals.py)
@@ -2084,6 +2090,7 @@ HELP = """🛡️ HomeGuard – הכי פשוט: /menu או הכפתור "🏠 �
 
 🕹 שליטה מרחוק במחשב (מהשיחה עם Claude):
 /remote – אילו מחשבים מוכנים · /remote stop – לעצור מיד
+/remote auto on|off – להתחיל בלי ✅ כשמבקשים דרך Claude (ברירת מחדל: off)
 
 📜 היסטוריה:
 /history [מספר] – האירועים האחרונים, גם אם ההודעות נמחקו מהצ'אט
@@ -2247,7 +2254,7 @@ def make_handler(hg: HomeGuard):
                 hg.web.logout(tok)
                 self._admin_json(200, {"ok": True}, cookie="")
             elif method == "POST" and path == "/admin/api/remote" and hg.remote:
-                self._admin_json(200, hg.remote.handle(body))
+                self._admin_json(200, hg.remote.handle(body, by_token=sess["kind"] == "token"))
             elif method == "POST" and path == "/admin/api/action":
                 try:
                     res = hg.web.action(body, sess["id"])
