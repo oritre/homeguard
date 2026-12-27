@@ -313,7 +313,7 @@ class ServerTest(unittest.TestCase):
         self.hg.set_menus()
         menus = {p.get("scope", {}).get("chat_id"): p["commands"] for m, p in self.tg.calls if m == "setMyCommands"}
         self.assertEqual(menus[None], [])
-        self.assertEqual(menus[2], [])
+        self.assertEqual([c["command"] for c in menus[2]], ["lock"])
         self.assertTrue(menus[1])
 
     def test_activity_while_locked_alerts_parents_once(self):
@@ -610,7 +610,8 @@ class HistoryTest(unittest.TestCase):
         text = self.tg.sent()[-1]["text"]
         self.assertEqual(text.count("רעי"), 1)  # one line, not one per parent
         self.assertIn("✅ רעי", text)  # the edited (decided) version
-        self.assertEqual(self.db.q("SELECT markup FROM messages WHERE chat=1")[0]["markup"], None)
+        markup = self.db.q("SELECT markup FROM messages WHERE chat=1")[0]["markup"]
+        self.assertEqual(json.loads(markup)["inline_keyboard"][0][0]["callback_data"][:3], "lo:")  # only the lock is left
 
     def test_audit_finds_deleted_messages_and_reports_who(self):
         self.cmd("/start", chat=2, name="חגית")
@@ -1368,6 +1369,115 @@ class MenuTest(unittest.TestCase):
         self.assertGreater(self.hg.state("חדר ילדים")["session"]["remaining"], before + 800)
         self.tap("m:sl:0")
         self.assertIsNone(self.hg.state("חדר ילדים")["session"])
+
+    # ---- locking
+    def open_for(self, kid="avishay", minutes=30):
+        for d in ("m:g", "m:gt:pc", f"m:gk:{kid}", "m:gm:allowlist", f"m:gx:{minutes}"):
+            self.tap(d)
+        return self.db.active_session("חדר ילדים")["id"]
+
+    def tap_message(self, data, chat, text, keyboard):
+        self.hg.handle_update({"callback_query": {"id": "q", "data": data, "from": {"first_name": "חגית"}, "message": {
+            "message_id": 77, "chat": {"id": chat}, "text": text, "reply_markup": {"inline_keyboard": keyboard}}}})
+        return [p for m, p in self.tg.calls if m == "answerCallbackQuery"][-1]["text"]
+
+    def is_open(self):
+        return self.hg.state("חדר ילדים")["session"] is not None
+
+    def test_open_for_a_kid_offers_to_lock(self):
+        self.tap("m:g")
+        self.tap("m:gt:pc")
+        self.assertNotIn("לנעול", str(self.last_keyboard()))  # nothing is open
+        self.open_for()
+        self.assertIn("lo:", str(self.last_keyboard()))
+        self.tap("m:g")
+        self.assertIn("'lv'", str(self.last_keyboard()))
+        self.tap("m:gt:pc")
+        self.assertIn("m:gl:0", str(self.last_keyboard()))
+        self.assertEqual(self.tap("m:gl:0"), "🔒 חדר ילדים ננעל")
+        self.assertFalse(self.is_open())
+        self.assertNotIn("m:gl:0", str(self.last_keyboard()))
+
+    def test_other_parent_locks_and_main_parent_is_told(self):
+        sid = self.open_for()
+        self.tg.calls.clear()
+        self.hg.handle_update({"message": {"chat": {"id": 2}, "text": "/lock", "from": {"first_name": "חגית"}}})
+        self.assertTrue(self.is_open())  # the command shows what is open, it doesn't lock by itself
+        self.assertTrue(all(p["chat_id"] == 2 for p in self.tg.sent()))
+        kb = str(self.last_keyboard())
+        self.assertIn(f"lw:{sid}", kb)
+        self.assertNotIn("m:", kb)  # no way into the main menu
+        self.tap(f"lw:{sid}", chat=2)
+        self.assertFalse(self.is_open())
+        self.assertTrue(any(p["chat_id"] == 1 and "ננעל" in p["text"] for p in self.tg.sent()))
+
+    def test_other_parent_gets_nothing_but_the_lock(self):
+        self.open_for()
+        before = self.db.active_session("חדר ילדים")["ends"]
+        self.tap("m:s", chat=1)
+        for d in ("m:se:0-15", "m:sl:0", "m:gl:0", "m:s"):
+            self.assertEqual(self.tap(d, chat=2), "התפריט זמין רק להורה הראשי")
+        self.tg.calls.clear()
+        for text in ("/extend חדר 15", "/status", "/sites", "/kids"):
+            self.hg.handle_update({"message": {"chat": {"id": 2}, "text": text, "from": {"first_name": "חגית"}}})
+        self.assertEqual(self.tg.sent(), [])
+        self.assertEqual(self.db.active_session("חדר ילדים")["ends"], before)
+
+    def test_stranger_cannot_lock(self):
+        sid = self.open_for()
+        self.tap(f"lo:{sid}", chat=99)
+        self.tap("la", chat=99)
+        self.hg.handle_update({"message": {"chat": {"id": 99}, "text": "🔒 נעילה"}})
+        self.assertTrue(self.is_open())
+
+    def test_lock_button_on_the_message_the_other_parent_got(self):
+        sid = self.open_for()
+        sent = [p for p in self.tg.sent() if p["chat_id"] == 2][-1]
+        kb = sent["reply_markup"]["inline_keyboard"]
+        self.assertEqual(kb[0][0]["callback_data"], f"lo:{sid}")
+        self.assertEqual(self.tap_message(f"lo:{sid}", 2, sent["text"], kb), "🔒 חדר ילדים ננעל")
+        self.assertFalse(self.is_open())
+        edit = self.tg.sent("editMessageText")[-1]
+        self.assertIn("ננעל ע\"י חגית", edit["text"])
+        self.assertNotIn("reply_markup", edit)
+        self.assertEqual(self.tap_message(f"lo:{sid}", 2, sent["text"], kb), "כבר נעול")
+
+    def test_old_message_never_locks_another_kid(self):
+        old = self.open_for("avishay")
+        again = self.open_for("evyatar")
+        self.assertIn("אביתר", self.tap(f"lo:{old}"))
+        self.assertTrue(self.is_open())
+        self.open_for("evyatar", 60)  # same kid, opened again: the message still means this kid
+        self.tap(f"lo:{again}")
+        self.assertFalse(self.is_open())
+
+    def test_lock_on_extension_request_closes_it_for_both(self):
+        sid = self.open_for()
+        self.hg.request_extension("חדר ילדים")
+        req = self.db.q("SELECT * FROM requests WHERE kind='extend'")[0]
+        sent = self.tg.sent()[-1]
+        kb = sent["reply_markup"]["inline_keyboard"]
+        self.assertIn(f"lo:{sid}", str(kb))
+        self.tg.calls.clear()
+        chat, mid = json.loads(req["messages"])[1]
+        self.hg.handle_update({"callback_query": {"id": "q", "data": f"lo:{sid}", "from": {"first_name": "חגית"}, "message": {
+            "message_id": mid, "chat": {"id": chat}, "text": sent["text"], "reply_markup": {"inline_keyboard": kb}}}})
+        self.assertFalse(self.is_open())
+        self.assertEqual(self.hg.request_status(req["id"])["status"], "cancelled")
+        edits = self.tg.sent("editMessageText")
+        self.assertEqual(sorted(e["chat_id"] for e in edits), [1, 2])  # once each, nothing written over it
+        self.assertTrue(all("ננעל" in e["text"] and "reply_markup" not in e for e in edits))
+
+    def test_deletion_check_keeps_the_buttons_that_are_there(self):
+        self.open_for()  # message 55 is now in the log
+        for data in (None, "m:s", "m:home"):
+            if data:
+                self.tap(data)
+            shown = self.tg.sent("editMessageText")[-1]["reply_markup"]["inline_keyboard"]
+            self.tg.calls.clear()
+            self.hg.audit()
+            probe = [p for p in self.tg.sent("editMessageReplyMarkup") if p["message_id"] == 55][-1]
+            self.assertEqual(probe["reply_markup"]["inline_keyboard"], shown)
 
     def test_settings_and_sites(self):
         self.tap("m:cs:full_internet-1")
