@@ -230,7 +230,11 @@ class RemoteService : AccessibilityService() {
     /** A stuck app takes seconds to not answer each question about its window: give up on it as a whole. */
     @Volatile private var deadline = Long.MAX_VALUE
 
-    fun startCommand() { deadline = SystemClock.elapsedRealtime() + 10_000 }
+    fun startCommand() {
+        deadline = SystemClock.elapsedRealtime() + 10_000
+        // Forget what was read before: we don't listen to every change on the screen.
+        if (Build.VERSION.SDK_INT >= 33) clearCache() else serviceInfo?.let { serviceInfo = it }
+    }
 
     private fun inTime() {
         if (SystemClock.elapsedRealtime() > deadline) throw RemoteError("האפליקציה שעל המסך לא עונה (תקועה?)")
@@ -459,7 +463,7 @@ class RemoteService : AccessibilityService() {
     }
 
     private fun field(): AccessibilityNodeInfo =
-        shownWindows().firstNotNullOfOrNull { w -> w.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable } }
+        shownWindows().sortedByDescending { it.isFocused }.firstNotNullOfOrNull { w -> w.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isEditable } }
             ?: throw RemoteError("אין שדה מסומן. קודם ללחוץ על השדה שבו רוצים לכתוב")
 
     private fun setText(n: AccessibilityNodeInfo, text: String, cursor: Int) {
@@ -486,9 +490,16 @@ class RemoteService : AccessibilityService() {
         val enter = text.endsWith("\n") && !field().isMultiLine
         val add = if (enter) text.trimEnd('\n') else text
         if (add.isNotEmpty()) {
-            val n = field()
-            val (before, after) = around(n)
-            setText(n, before + add + after, before.length + add.length)
+            var done = false
+            for (attempt in 1..2) {
+                val n = field()
+                val old = around(n)
+                setText(n, old.first + add + old.second, old.first.length + add.length)
+                Thread.sleep(200)
+                // Some screens build themselves again and drop it: look, don't trust.
+                if (n.isPassword || !n.refresh() || around(n) != old) { done = true; break }
+            }
+            if (!done) throw RemoteError("השדה לא קיבל את הטקסט")
         }
         if (enter) key("enter")
     }

@@ -195,8 +195,6 @@ class GuardService : Service() {
         }
         apply()
         reportApps()
-        if (RemoteService.instance == null && (session() == null || vpnRevoked) &&
-            SystemClock.elapsedRealtime() > hiddenUntil) AppControl.leaveHider(this, LockWatch.front(this))
         val lockShown = (overlay?.visible == true && (canDrawOverlay() || RemoteService.instance != null)) || SystemClock.elapsedRealtime() <= hiddenUntil ||
             RemoteService.instance?.coverShown == true
         LockWatch.check(this, session() == null || vpnRevoked || covered(), lockShown)
@@ -290,6 +288,9 @@ class GuardService : Service() {
             lastLocked = locked
             AppControl.setLockedChrome(this, locked)
             if (locked) pauseMedia() else releaseAudio()
+        }
+        if (locked && RemoteService.instance == null && SystemClock.elapsedRealtime() > hiddenUntil) {
+            AppControl.leaveHider(this, LockWatch.front(this))
         }
         main.post {
             overlay?.update(s, lastState?.optBoolean("extend_pending") ?: false, api.online)

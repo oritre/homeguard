@@ -233,8 +233,9 @@ def main():
             except Exception:  # noqa: BLE001
                 pass
         stop()
+        sh(f"settings put secure enabled_accessibility_services {SERVICE}")  # some checks turn it off
         print(f"   ({time.time() - t:.0f}s)", flush=True)
-        time.sleep(1.5)
+        time.sleep(3)
 
     # ---------------------------------------------------------------- checks
     def not_ready_without_permission():
@@ -333,7 +334,8 @@ def main():
         until("Settings to open", lambda: do("open", target="Settings").get("ok"), 10)
         until("the settings' texts", lambda: any("etwork" in n for n in names()), 20)
         page = names()
-        good(do("scroll", amount=-3))
+        spot = item("isplay")
+        good(do("scroll", amount=-3, x=spot["x"], y=spot["y"]))
         until("the page to scroll", lambda: names() != page, 5)
         m = monitor("4-cover")
         if m["lock"] < 0.8 or m["edges"] < 0.95:
@@ -349,7 +351,7 @@ def main():
             field = next((i for i in res["items"] if i["type"] == "Edit" and "irst" in i["name"]), None)
             if field:
                 break
-            for word in ("Cancel", "Skip", "Not now", "OK", "Allow"):
+            for word in ("Cancel", "CANCEL", "Skip", "Not now", "OK", "Allow"):
                 if any(word == n for n in names(res)):
                     press(word)
                     break
@@ -363,7 +365,7 @@ def main():
         time.sleep(1)
         got = next((n for n in names() if "שלום" in n), names())
         if got != "שלום abc 1":
-            raise Fail(got)
+            raise Fail(f"{got} {[i for i in look()['items'] if i['type'] == 'Edit']}")
         m = monitor("5-typed")
         if m["lock"] < 0.8 or m["edges"] < 0.95:
             raise Fail(f"the keyboard or the app is visible: {m}")
@@ -447,9 +449,6 @@ def main():
         res = do("screen", image=False)
         if res.get("ok"):
             raise Fail(res)
-        stop()
-        sh(f"settings put secure enabled_accessibility_services {SERVICE}")
-        time.sleep(3)
         return f"{took:.1f}s", res["error"]
 
     def crash():
