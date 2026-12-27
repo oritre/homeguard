@@ -168,6 +168,8 @@ class GuardService : Service() {
 
     fun stopRemote() { remote?.stop() }
 
+    val remoteRunning get() = remote?.over == false
+
     fun pollOnce() {
         if (!prefs.configured) {
             main.post { overlay?.hide() }

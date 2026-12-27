@@ -52,7 +52,7 @@ object Updater {
     }
 
     fun check(svc: GuardService, fromBot: Boolean = false) {
-        if (busy) return
+        if (busy || (svc.remoteRunning && !fromBot)) return
         busy = true
         try {
             svc.prefs.lastUpdateCheck = System.currentTimeMillis()

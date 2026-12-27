@@ -60,6 +60,9 @@ class RemoteControl(private val svc: GuardService, private val control: String) 
     val id get() = control
 
     fun start() {
+        // A device that woke up only to look for a control must not fall asleep before the screen is on.
+        svc.getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "homeguard:start").acquire(15_000)
         worker = Thread {
             Log.i(TAG, "remote control started")
             try {
@@ -144,6 +147,10 @@ class RemoteControl(private val svc: GuardService, private val control: String) 
             Thread.sleep(minOf(15, c.optInt("seconds", 2)) * 1000L)
             return null
         }
+        // Just turned on, or the app has just started again: the service connects a moment later.
+        val until = SystemClock.elapsedRealtime() + 8000
+        while (RemoteService.instance == null && RemoteService.enabled(svc) &&
+            SystemClock.elapsedRealtime() < until) Thread.sleep(200)
         val rs = RemoteService.instance
             ?: throw RemoteError("השליטה מרחוק כבויה בטאבלט. צריך להפעיל את 'HomeGuard: שליטה מרחוק' בהגדרות הנגישות")
         wakeScreen()

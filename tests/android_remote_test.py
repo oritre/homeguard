@@ -115,7 +115,20 @@ def main():
     sdk = int(sh("getprop ro.build.version.sdk"))
     print("Android API", sdk, flush=True)
     adb("install", "-g", sys.argv[1])
-    print(sh(f"dpm set-device-owner {PKG}/.AdminReceiver").strip())
+    for attempt in range(10):  # some system images add an account of their own just after the start
+        out = sh(f"dpm set-device-owner {PKG}/.AdminReceiver 2>&1", check=False)
+        if "Success" in out:
+            break
+        found = sh("dumpsys account")
+        kinds = set(re.findall(r"Account \{name=.*?, type=(.*?)\}", found))
+        makers = [m[1] for m in re.findall(r"AuthenticatorDescription \{type=(.*?)\}, ComponentInfo\{(.*?)/", found)
+                  if m[0] in kinds]
+        print("   no device owner yet, accounts:", kinds, makers, flush=True)
+        for pkg in makers:
+            sh(f"pm disable-user --user 0 {pkg}", check=False)
+        time.sleep(4)
+    else:
+        raise Fail(out[:400])
     for op in ("SYSTEM_ALERT_WINDOW", "ACTIVATE_VPN", "GET_USAGE_STATS"):
         sh(f"appops set {PKG} {op} allow")
     sh(f"dumpsys deviceidle whitelist +{PKG}")
@@ -452,16 +465,24 @@ def main():
             raise Fail(res)
         return f"{took:.1f}s", res["error"]
 
+    def locks_again(name):
+        """After the app's process died: soon a lock screen again, and it stays."""
+        t = time.time()
+        until("a lock on the screen", lambda: monitor(name)["lock"] > 0.6, 12)
+        took = time.time() - t
+        gaps, end = [], time.time() + 14
+        while time.time() < end:
+            if monitor(name + "-after")["lock"] < 0.6:
+                gaps.append(round(time.time() - t, 1))
+        if gaps:
+            raise Fail(f"locked after {took:.1f}s but open again at {gaps}")
+        return took
+
     def crash():
         covered()
         until("Settings to open", lambda: do("open", target="Settings").get("ok"), 10)
         sh(f"am crash {PKG}")
-        t = time.time()
-        until("some lock", lambda: any(lock_window().values()), 40)
-        took = time.time() - t
-        m = monitor("11-crash")
-        if m["lock"] < 0.6:
-            raise Fail(m)
+        took = locks_again("11-crash")
         stop()
         locked_now("11-locked", 15)
         return f"locked again after {took:.1f}s"
@@ -471,12 +492,7 @@ def main():
         covered()
         until("Settings to open", lambda: do("open", target="Settings").get("ok"), 10)
         adb("install", "-r", "-g", sys.argv[1])
-        t = time.time()
-        until("some lock", lambda: any(lock_window().values()), 40)
-        took = time.time() - t
-        m = monitor("16-update")
-        if m["lock"] < 0.6:
-            raise Fail(m)
+        took = locks_again("16-update")
         until("the control to go on", lambda: do("screen", image=False).get("ok"), 40)
         if monitor("16-later")["lock"] < 0.8:
             raise Fail("open after an update")
