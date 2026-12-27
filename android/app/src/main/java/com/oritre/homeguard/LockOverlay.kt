@@ -68,7 +68,9 @@ class LockOverlay(private val svc: GuardService) {
         if (shown && root.isAttachedToWindow && host === rs) return
         if (shown) { try { wm.removeViewImmediate(root) } catch (_: Exception) {} }
         shown = false
+        val changed = host !== rs
         host = rs
+        if (changed) render()
         wm = (rs ?: svc).getSystemService(WindowManager::class.java)
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -135,6 +137,9 @@ class LockOverlay(private val svc: GuardService) {
         textSize = 18f
         gravity = Gravity.CENTER
         setSingleLine()
+        setOnFocusChangeListener { v, on ->
+            if (on && host != null) root.postDelayed({ root.smoothScrollTo(0, maxOf(0, v.top - 48)) }, 200)
+        }
         inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
     }
@@ -165,6 +170,10 @@ class LockOverlay(private val svc: GuardService) {
             Screen.PROTECTION_OFF -> renderProtectionOff()
         }
         if (message.isNotEmpty()) add(text(message, 15f, danger), 24)
+        // The system doesn't shrink the accessibility service's window for the keyboard: leave room to scroll.
+        val typing = host != null && (0 until box.childCount).any { box.getChildAt(it) is EditText }
+        box.gravity = if (typing) Gravity.CENTER_HORIZONTAL else Gravity.CENTER
+        box.setPadding(64, 96, 64, if (typing) svc.resources.displayMetrics.heightPixels * 2 / 3 else 96)
     }
 
     private fun renderPickName() {

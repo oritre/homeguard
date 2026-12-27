@@ -280,12 +280,13 @@ def main():
         before = monitor("1-note-before")["lock"]
         sh(f"input tap {f['x']} {f['y']}")
         time.sleep(2.5)
-        after = monitor("1-note-keyboard")["lock"]
+        m = monitor("1-note-keyboard")
+        after = m["lock"]
         sh("input text homework")
         time.sleep(1)
         start()
-        if not any("homework" in n for n in names()):
-            raise Fail(names())
+        if item("homework")["y"] > m["size"][1] * 0.45:
+            raise Fail(f"the keyboard hides the field: {item('homework')}")
         good(do("key", keys="back"))  # the keyboard goes
         time.sleep(1)
         press("חזרה")
