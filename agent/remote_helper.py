@@ -6,8 +6,8 @@ whatever is on the screen: a desktop, the HomeGuard lock screen or Windows' own 
 
 It only makes outgoing calls to the HomeGuard server, and obeys only answers signed with this PC's key
 (see server/remote_control.py). It never unlocks anything. When the PC was opened just for the control, the
-lock screen stays on the monitor (see lockscreen.pyw) and this helper keeps the physical mouse and keyboard
-from reaching what runs behind it.
+lock screen stays on the monitor (see lockscreen.pyw), this helper keeps the physical mouse and keyboard
+from reaching what runs behind it, and its Cover hides what opens above the lock screen (the Start menu).
 """
 from __future__ import annotations
 
@@ -170,6 +170,48 @@ if winctl.IS_WIN:
                                     wintypes.UINT]
     user32.MsgWaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD,
                                                  wintypes.DWORD]
+    WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+    class WNDCLASS(ctypes.Structure):
+        _fields_ = [("style", wintypes.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                    ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE), ("hIcon", wintypes.HANDLE),
+                    ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HANDLE),
+                    ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
+
+    class PAINTSTRUCT(ctypes.Structure):
+        _fields_ = [("hdc", wintypes.HDC), ("fErase", wintypes.BOOL), ("rcPaint", wintypes.RECT),
+                    ("fRestore", wintypes.BOOL), ("fIncUpdate", wintypes.BOOL), ("rgbReserved", wintypes.BYTE * 32)]
+
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASS)]
+    user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.HWND,
+                                       wintypes.HMENU, wintypes.HINSTANCE, ctypes.c_void_p]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, wintypes.BYTE, wintypes.DWORD]
+    user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    user32.GetWindowDisplayAffinity.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                    ctypes.c_int, wintypes.UINT]
+    user32.ShowWindow.argtypes = user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.UpdateWindow.argtypes = [wintypes.HWND]
+    user32.BeginPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+    user32.BeginPaint.restype = wintypes.HDC
+    user32.EndPaint.argtypes = [wintypes.HWND, ctypes.POINTER(PAINTSTRUCT)]
+    user32.DrawTextW.argtypes = [wintypes.HDC, wintypes.LPCWSTR, ctypes.c_int, ctypes.POINTER(wintypes.RECT),
+                                 wintypes.UINT]
+    user32.TranslateMessage.argtypes = user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = LRESULT
+    user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                                           wintypes.UINT, wintypes.UINT, ctypes.c_void_p]
+    gdi32.CreateSolidBrush.argtypes = [wintypes.DWORD]
+    gdi32.CreateSolidBrush.restype = wintypes.HBRUSH
+    gdi32.CreateFontW.argtypes = [ctypes.c_int] * 5 + [wintypes.DWORD] * 8 + [wintypes.LPCWSTR]
+    gdi32.CreateFontW.restype = wintypes.HFONT
+    gdi32.SetTextColor.argtypes = [wintypes.HDC, wintypes.DWORD]
+    gdi32.SetBkMode.argtypes = [wintypes.HDC, ctypes.c_int]
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
     gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
@@ -369,6 +411,93 @@ class InputGuard(threading.Thread):
                 time.sleep(1)
 
 
+class Cover(threading.Thread):
+    """While `show` is set, a picture of the lock screen on the monitor, above everything Windows puts over
+    regular windows: the Start menu, the taskbar, notifications. Only a program Windows trusts for
+    accessibility may do that (TokenUIAccess, given by the agent), and `up()` is measured: without it the lock
+    screen never lets the control work behind it. Pictures don't include it and clicks pass through it."""
+
+    TITLE = "HomeGuard cover"
+    UIACCESS_BAND = 2
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.show = False
+        self.hwnd = None
+        self.rect = None
+
+    def up(self) -> bool:
+        hwnd, affinity, band = self.hwnd, wintypes.DWORD(), wintypes.DWORD()
+        return bool(self.show and hwnd and user32.IsWindowVisible(hwnd) and self.rect == screen_rect()
+                    and user32.GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity)) and affinity.value == 0x11
+                    and user32.GetWindowBand(ctypes.c_void_p(hwnd), ctypes.byref(band))
+                    and band.value == self.UIACCESS_BAND)
+
+    def _proc(self, hwnd, msg, wparam, lparam):
+        if msg == 0x000F:  # WM_PAINT
+            ps = PAINTSTRUCT()
+            dc = user32.BeginPaint(hwnd, ctypes.byref(ps))
+            gdi32.SetBkMode(dc, 1)
+            x, y, _, _ = screen_rect()
+            w, h = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)  # the texts are on the main screen
+            for text, size, color, at in (("המחשב נעול", h // 18, 0xF8F4F2, 0.36),
+                                          ("ההורים עובדים עכשיו על המחשב מרחוק.\n"
+                                           "העכבר והמקלדת כאן לא פעילים.", h // 42, 0xC5B3AA, 0.45)):
+                font = gdi32.CreateFontW(-size, 0, 0, 0, 700 if at < 0.4 else 400, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+                old = gdi32.SelectObject(dc, font)
+                gdi32.SetTextColor(dc, color)
+                box = wintypes.RECT(-x, -y + int(h * at), -x + w, -y + h)
+                user32.DrawTextW(dc, text, -1, ctypes.byref(box), 0x1 | 0x20000)  # DT_CENTER | DT_RTLREADING
+                gdi32.SelectObject(dc, old)
+                gdi32.DeleteObject(font)
+            user32.EndPaint(hwnd, ctypes.byref(ps))
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _create(self):
+        module = kernel32.GetModuleHandleW(None)
+        self.wndproc = WNDPROC(self._proc)  # must live as long as the window
+        cls = WNDCLASS(lpfnWndProc=self.wndproc, hInstance=module, lpszClassName="HomeGuardCover",
+                       hbrBackground=gdi32.CreateSolidBrush(0x33241D))  # the lock screen's color
+        user32.RegisterClassW(ctypes.byref(cls))
+        # TOPMOST | TRANSPARENT | TOOLWINDOW | LAYERED | NOACTIVATE, a popup
+        hwnd = user32.CreateWindowExW(0x8 | 0x20 | 0x80 | 0x80000 | 0x08000000, "HomeGuardCover", self.TITLE,
+                                      0x80000000, 0, 0, 1, 1, None, None, module, None)
+        if not hwnd:
+            raise OSError(f"no cover window ({ctypes.get_last_error()})")
+        user32.SetLayeredWindowAttributes(hwnd, 0, 255, 2)
+        if not user32.SetWindowDisplayAffinity(hwnd, 0x11):  # not in pictures (WDA_EXCLUDEFROMCAPTURE)
+            log.warning("cover: it shows in pictures (%s)", ctypes.get_last_error())
+        self.hwnd = hwnd
+
+    def run(self):
+        msg = wintypes.MSG()
+        was_up = False
+        while True:
+            try:
+                if self.show and not self.hwnd:
+                    self._create()
+                if self.hwnd and self.show:
+                    rect = screen_rect()
+                    x, y, w, h = rect
+                    user32.SetWindowPos(self.hwnd, -1, x, y, w, h, 0x0010 | 0x0040)  # NOACTIVATE | SHOWWINDOW
+                    if rect != self.rect:
+                        user32.UpdateWindow(self.hwnd)
+                        self.rect = rect
+                elif self.hwnd:
+                    user32.ShowWindow(self.hwnd, 0)
+                if self.up() != was_up:
+                    was_up = not was_up
+                    log.info("cover above everything: %s", "yes" if was_up else "no")
+                user32.MsgWaitForMultipleObjects(0, None, False, 200, 0x04FF)
+                while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
+                    user32.TranslateMessage(ctypes.byref(msg))
+                    user32.DispatchMessageW(ctypes.byref(msg))
+            except Exception:
+                log.exception("cover failed")
+                time.sleep(1)
+
+
 # ------------------------------------------------------------------ commands
 
 class Commands:
@@ -434,10 +563,19 @@ class Commands:
         press(parse_keys(c["keys"]))
 
     def do_type(self, c):
-        for kind, value in text_units(c["text"]):
+        self.wait_for_window()
+        time.sleep(0.2)
+        for i, (kind, value) in enumerate(text_units(c["text"])):
             make = key if kind == "key" else char
             send_inputs([make(value), make(value, True)])
-            time.sleep(0.005)
+            time.sleep(0.01)
+            if i % 8 == 0:  # a program that is still starting mixes up what comes faster than it reads
+                self.wait_for_window()
+
+    @staticmethod
+    def wait_for_window():
+        """Until the front window answers (up to 3 seconds)."""
+        user32.SendMessageTimeoutW(user32.GetForegroundWindow(), 0, 0, 0, 0x2, 3000, None)
 
     def do_open(self, c):
         """Opens as the signed-in Windows user, never as SYSTEM, and never on a locked PC."""
@@ -550,7 +688,7 @@ class Helper:
         self.token, self.key, self.control = token, key_, control
         self.commands = commands
         self.still_here = still_here
-        self.guard = None
+        self.guard = self.cover = None
         self.over = False
         self.n_lock = threading.Lock()
         self.n = 0
@@ -599,6 +737,8 @@ class Helper:
                 break
             if self.guard:
                 self.guard.block = bool(res.get("block_input"))
+            if self.cover:
+                self.cover.show = bool(res.get("block_input"))
             cmd = res.get("command")
             if cmd and not self.over:
                 started = time.time()
@@ -633,11 +773,15 @@ def main() -> None:
                     still_here=lambda: winctl.console_session()[0] == sid)
     guard = helper.guard = InputGuard(helper.stop)
     guard.start()
+    cover = helper.cover = Cover()
+    cover.start()
+    leaving = threading.Event()
 
     def tell_agent():
         """Every second: is the physical input blocked (or the lock screen must not let clicks through)?"""
         while True:
-            body = json.dumps({"secret": a.secret, "blocking": guard.working()}).encode()
+            body = json.dumps({"secret": a.secret, "blocking": guard.working() and cover.up()
+                               and not leaving.is_set()}).encode()
             try:
                 req = urllib.request.Request(local_url + "/remote_helper", data=body, method="POST",
                                              headers={"Content-Type": "application/json"})
@@ -655,6 +799,9 @@ def main() -> None:
     except Exception:
         log.exception("remote control failed")
     log.info("remote control over" if finished else "helper out")
+    if cover.show:
+        leaving.set()  # the lock screen closes; the cover goes only after it, or an open menu would be seen
+        time.sleep(4)
     logging.shutdown()
     os._exit(winctl.FINISHED if finished else 1)  # don't wait for a stop() call still talking to the server
 

@@ -491,6 +491,9 @@ class AgentSide(unittest.TestCase):
         self.assertIn("--control=c1", self.launched[0][1])
         self.state()
         self.agent.remote_step()
+        self.launched[0][2].end.assert_not_called()  # a few seconds to leave after the lock screen has closed
+        self.agent.helper_ended -= 9
+        self.agent.remote_step()
         self.launched[0][2].end.assert_called_once()
         self.assertIsNone(self.agent.helper)
 
@@ -525,6 +528,10 @@ class AgentSide(unittest.TestCase):
         self.state(remote="c1")
         self.agent.remote_step()
         self.agent.state_time -= 61
+        self.agent.remote_step()
+        self.agent.helper_report({"secret": self.agent.helper_secret, "blocking": True})
+        self.assertFalse(self.agent.for_lock_screen({"covered": True})["ready"])  # a real lock at once
+        self.agent.helper_ended -= 9
         self.agent.remote_step()
         self.assertIsNone(self.agent.helper)
 

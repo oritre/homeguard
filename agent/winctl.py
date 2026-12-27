@@ -179,6 +179,9 @@ def launch_as_system(session_id: int, cmdline: str, cwd: str) -> Running | None:
         if not _advapi.SetTokenInformation(token, 12, ctypes.byref(sid), 4):  # TokenSessionId
             log.warning("SetTokenInformation failed: %s", ctypes.get_last_error())
             return None
+        # Lets the helper's cover lie above the Start menu and the taskbar, which are above any regular window.
+        if not _advapi.SetTokenInformation(token, 26, ctypes.byref(wintypes.DWORD(1)), 4):  # TokenUIAccess
+            log.warning("TokenUIAccess failed: %s", ctypes.get_last_error())
         si, pi = STARTUPINFO(), PROCESS_INFORMATION()
         si.cb = ctypes.sizeof(si)
         si.lpDesktop = "winsta0\\default"
