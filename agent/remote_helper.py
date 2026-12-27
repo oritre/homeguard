@@ -454,8 +454,15 @@ class Commands:
 
     def do_screen(self, c):
         asked = time.time()
-        desktop = on_input_desktop()
-        x, y, w, h, bits = capture()
+        for left in (3, 2, 1, 0):  # fails for a moment while Windows moves between the desktop and its own screen
+            try:
+                desktop = on_input_desktop()
+                x, y, w, h, bits = capture()
+                break
+            except OSError:
+                if not left:
+                    raise
+                time.sleep(0.5)
         point = wintypes.POINT()
         user32.GetCursorPos(ctypes.byref(point))
         title = ctypes.create_unicode_buffer(300)

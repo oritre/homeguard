@@ -5,6 +5,7 @@
 Starts the real server (with a pretend Telegram), the real lock screen, and the agent's remote-control part as
 SYSTEM. The agent's firewall, DNS and account changes are left out: they would cut the machine off.
 """
+import base64
 import ctypes
 import json
 import os
@@ -121,6 +122,8 @@ def main():
             data = r.read()
         with open(os.path.join(SHOTS, name + ".png"), "wb") as f:
             f.write(data)
+        if name in ("3-typed", "5-windows-after-space"):  # the log is easier to reach than the artifact
+            print(f"IMAGE {name} " + base64.b64encode(data).decode())
 
     def pixel_share(name):
         """How much of a saved screenshot has the lock screen's color."""
@@ -189,10 +192,13 @@ def main():
         assert lock_window() == {"visible": True, "through": True, "topmost": True, "hidden_from_capture": True}
         good(do("open", target="notepad"))
         until("notepad", lambda: "otepad" in do("screen", image=False).get("window", ""), 40)
-        res = good(do("screen"))
-        shot("2-behind", res)
-        assert res["showing"] == "desktop", res
-        edit = next(i for i in res["items"] if i["type"] in ("Edit", "Document"))
+        def text_field():
+            res = good(do("screen"))
+            shot("2-behind", res)
+            assert res["showing"] == "desktop", res
+            print("  ", json.dumps(res["items"], ensure_ascii=False)[:1200])
+            return next((i for i in res["items"] if i["type"] in ("Edit", "Document")), None)
+        edit = until("notepad's text field", text_field)
         good(do("click", x=edit["x"], y=edit["y"]))
         good(do("type", text="shalom שלום 123"))
         time.sleep(1)
@@ -205,6 +211,28 @@ def main():
                               "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw"],
                              capture_output=True).stdout.decode("utf-8", "replace").strip()
         assert got == "shalom שלום 123", got
+
+    def input_guard():
+        """Real devices can't be faked, but Windows marks what software sends: hand the hooks both kinds."""
+        import remote_helper as rh
+        stopped = []
+        guard = rh.InputGuard(lambda: stopped.append(1))
+
+        def mouse(flags):
+            e = rh.MSLLHOOKSTRUCT(flags=flags)
+            return guard._mouse(0, 0x201, ctypes.addressof(e))
+
+        def key(vk, flags):
+            e = rh.KBDLLHOOKSTRUCT(vkCode=vk, flags=flags)
+            return guard._keyboard(0, 0x100, ctypes.addressof(e))
+        assert (mouse(0), key(65, 0)) == (0, 0), "blocks although it shouldn't"
+        guard.block = True
+        assert (mouse(0), key(65, 0)) == (1, 1), "a real device gets through"
+        assert (mouse(1), key(65, 0x10)) == (0, 0), "the control's own input is blocked"
+        for _ in range(3):
+            key(0x1B, 0)
+            key(0x1B, 0x80)
+        until("Esc three times to stop", lambda: stopped, 3)
 
     def helper_crash():
         subprocess.run(["powershell", "-NoProfile", "-Command",
@@ -242,6 +270,7 @@ def main():
                          ("a locked PC opens no programs", locked_refuses_programs),
                          ("pressing a kid's name only asks the parents", press_name_asks_only),
                          ("working behind the lock screen", behind_the_lock),
+                         ("only real devices are blocked", input_guard),
                          ("a crashed helper: locked at once, then back", helper_crash),
                          ("the end of a control is a real lock", ends_locked),
                          ("Windows' own lock and sign-in screen", lambda: (start(open="full"), windows_screen())),
