@@ -36,6 +36,28 @@ if IS_WIN:
     _ntdll.NtSuspendProcess.argtypes = [wintypes.HANDLE]
     _ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
     _wtsapi.WTSDisconnectSession.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL]
+    _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.CreateProcessW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD,
+        ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p]
+    _advapi.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    _advapi.DuplicateTokenEx.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.c_void_p, ctypes.c_int,
+                                         ctypes.c_int, ctypes.POINTER(wintypes.HANDLE)]
+    _advapi.SetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+
+    class STARTUPINFO(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
+                    ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
+                    ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
+                    ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD),
+                    ("dwFlags", wintypes.DWORD), ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
+                    ("lpReserved2", ctypes.c_void_p), ("hStdInput", wintypes.HANDLE),
+                    ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE)]
+
+    class PROCESS_INFORMATION(ctypes.Structure):
+        _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
+                    ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
 
 
 def run(cmd: list[str], timeout: int = 60) -> str:
@@ -81,19 +103,6 @@ def launch_in_session(session_id: int, cmdline: str, cwd: str) -> bool:
         log.info("[dry-run] launch in session %s: %s", session_id, cmdline)
         return False
 
-    class STARTUPINFO(ctypes.Structure):
-        _fields_ = [("cb", wintypes.DWORD), ("lpReserved", wintypes.LPWSTR), ("lpDesktop", wintypes.LPWSTR),
-                    ("lpTitle", wintypes.LPWSTR), ("dwX", wintypes.DWORD), ("dwY", wintypes.DWORD),
-                    ("dwXSize", wintypes.DWORD), ("dwYSize", wintypes.DWORD), ("dwXCountChars", wintypes.DWORD),
-                    ("dwYCountChars", wintypes.DWORD), ("dwFillAttribute", wintypes.DWORD),
-                    ("dwFlags", wintypes.DWORD), ("wShowWindow", wintypes.WORD), ("cbReserved2", wintypes.WORD),
-                    ("lpReserved2", ctypes.c_void_p), ("hStdInput", wintypes.HANDLE),
-                    ("hStdOutput", wintypes.HANDLE), ("hStdError", wintypes.HANDLE)]
-
-    class PROCESS_INFORMATION(ctypes.Structure):
-        _fields_ = [("hProcess", wintypes.HANDLE), ("hThread", wintypes.HANDLE),
-                    ("dwProcessId", wintypes.DWORD), ("dwThreadId", wintypes.DWORD)]
-
     userenv = ctypes.WinDLL("userenv", use_last_error=True)
     token = wintypes.HANDLE()
     if not _wtsapi.WTSQueryUserToken(wintypes.ULONG(session_id), ctypes.byref(token)):
@@ -120,6 +129,82 @@ def launch_in_session(session_id: int, cmdline: str, cwd: str) -> bool:
         if env:
             userenv.DestroyEnvironmentBlock(env)
         _kernel32.CloseHandle(token)
+
+
+def my_session() -> int | None:
+    if not IS_WIN:
+        return None
+    sid = wintypes.DWORD()
+    _kernel32.ProcessIdToSessionId(os.getpid(), ctypes.byref(sid))
+    return sid.value
+
+
+class Running:
+    """A program started by launch_as_system."""
+
+    def __init__(self, handle, session_id: int):
+        self.handle, self.session_id = handle, session_id
+
+    def alive(self) -> bool:
+        return _kernel32.WaitForSingleObject(self.handle, 0) == 0x102  # WAIT_TIMEOUT
+
+    def end(self) -> None:
+        _kernel32.TerminateProcess(self.handle, 1)
+        _kernel32.CloseHandle(self.handle)
+
+
+def launch_as_system(session_id: int, cmdline: str, cwd: str) -> Running | None:
+    """Start a program as SYSTEM inside the session at the screen (also when nobody is signed in: Windows'
+    sign-in screen has a session too). Used only for the remote-control helper."""
+    if not IS_WIN or session_id is None:
+        log.info("[dry-run] launch as system in session %s", session_id)
+        return None
+    own, token = wintypes.HANDLE(), wintypes.HANDLE()
+    if not _advapi.OpenProcessToken(_kernel32.GetCurrentProcess(), 0x000F01FF, ctypes.byref(own)):
+        log.warning("OpenProcessToken failed: %s", ctypes.get_last_error())
+        return None
+    try:
+        if not _advapi.DuplicateTokenEx(own, 0x02000000, None, 2, 1, ctypes.byref(token)):  # a primary token
+            log.warning("DuplicateTokenEx failed: %s", ctypes.get_last_error())
+            return None
+        sid = wintypes.DWORD(session_id)
+        if not _advapi.SetTokenInformation(token, 12, ctypes.byref(sid), 4):  # TokenSessionId
+            log.warning("SetTokenInformation failed: %s", ctypes.get_last_error())
+            return None
+        si, pi = STARTUPINFO(), PROCESS_INFORMATION()
+        si.cb = ctypes.sizeof(si)
+        si.lpDesktop = "winsta0\\default"
+        if not _advapi.CreateProcessAsUserW(token, None, ctypes.create_unicode_buffer(cmdline), None, None, False,
+                                            NO_WINDOW, None, cwd, ctypes.byref(si), ctypes.byref(pi)):
+            log.warning("CreateProcessAsUser (system) failed: %s", ctypes.get_last_error())
+            return None
+        _kernel32.CloseHandle(pi.hThread)
+        return Running(pi.hProcess, session_id)
+    finally:
+        _kernel32.CloseHandle(own)
+        if token:
+            _kernel32.CloseHandle(token)
+
+
+def run_on_desktop(cmdline: str, desktop: str, timeout: float) -> bool:
+    """Run a hidden program on one of this session's desktops and wait; it is ended if it takes too long."""
+    if not IS_WIN:
+        return False
+    si, pi = STARTUPINFO(), PROCESS_INFORMATION()
+    si.cb = ctypes.sizeof(si)
+    si.lpDesktop = desktop
+    if not _kernel32.CreateProcessW(None, ctypes.create_unicode_buffer(cmdline), None, None, False, NO_WINDOW,
+                                    None, None, ctypes.byref(si), ctypes.byref(pi)):
+        log.warning("CreateProcess failed: %s", ctypes.get_last_error())
+        return False
+    try:
+        if _kernel32.WaitForSingleObject(pi.hProcess, int(timeout * 1000)) == 0:
+            return True
+        _kernel32.TerminateProcess(pi.hProcess, 1)
+        return False
+    finally:
+        _kernel32.CloseHandle(pi.hThread)
+        _kernel32.CloseHandle(pi.hProcess)
 
 
 def keep_wifi_connected() -> None:

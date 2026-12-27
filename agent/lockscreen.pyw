@@ -79,6 +79,33 @@ def my_identity() -> tuple[str, int | None]:
     return user, sid.value
 
 
+def let_through(root: tk.Tk, on: bool) -> bool:
+    """While an approved remote control works behind this lock screen: the monitor keeps showing only the lock
+    screen, screenshots show what is behind it, and clicks pass through (the agent's helper blocks the physical
+    mouse and keyboard, so only the remote control's clicks exist). True if Windows did it."""
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    u = ctypes.WinDLL("user32", use_last_error=True)
+    u.GetAncestor.argtypes, u.GetAncestor.restype = [ctypes.c_void_p, ctypes.c_uint], ctypes.c_void_p
+    u.GetWindowLongPtrW.argtypes, u.GetWindowLongPtrW.restype = [ctypes.c_void_p, ctypes.c_int], ctypes.c_ssize_t
+    u.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t]
+    u.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+    u.SetWindowDisplayAffinity.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    u.SetLayeredWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_ubyte, ctypes.c_uint]
+    hwnd = u.GetAncestor(root.winfo_id(), 2)  # GA_ROOT
+    extra = 0x20 | 0x80000 | 0x08000000  # WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE
+    style = u.GetWindowLongPtrW(hwnd, -20)
+    if on:
+        if not u.SetWindowDisplayAffinity(hwnd, 0x11):  # WDA_EXCLUDEFROMCAPTURE (Windows 10 2004 and later)
+            return False
+        u.SetWindowLongPtrW(hwnd, -20, style | extra)
+        return bool(u.SetLayeredWindowAttributes(hwnd, 0, 255, 2))  # fully opaque
+    u.SetWindowLongPtrW(hwnd, -20, style & ~extra)
+    u.SetWindowDisplayAffinity(hwnd, 0)
+    return True
+
+
 def virtual_screen(root: tk.Tk) -> tuple[int, int, int, int]:
     if sys.platform == "win32":
         import ctypes
@@ -110,7 +137,8 @@ class LockScreen:
         self.focus_widget = self.root
         self.root.bind_all("<FocusIn>", lambda e: setattr(self, "focus_widget", e.widget), add="+")
 
-        self.state = "locked"  # locked | waiting | unlocked
+        self.state = "locked"  # locked | waiting | unlocked | covered (a remote control works behind the lock)
+        self.through = False  # covered, and clicks pass through (see let_through)
         self.request_id = None
         self.remaining = 0
         self.warned = set()
@@ -212,6 +240,17 @@ class LockScreen:
                   command=self.done).pack(side="right", padx=(6, 2), pady=4)
         self.site_dialog = None
         self.timer.withdraw()
+
+        # Shown while a parent's remote control is on and someone may be using the PC. Anyone can stop it.
+        self.banner = tk.Toplevel(self.root)
+        self.banner.overrideredirect(True)
+        self.banner.attributes("-topmost", True)
+        self.banner.configure(bg="#b26a00")
+        tk.Label(self.banner, text="🕹 ההורים שולטים עכשיו במחשב מרחוק", font=(FONT, 12, "bold"), fg="white",
+                 bg="#b26a00", padx=12).pack(side="right", pady=4)
+        tk.Button(self.banner, text="עצירה", font=(FONT, 10), relief="flat", bg="#39445a", fg=FG,
+                  command=lambda: call("POST", "/remote_stop", {})).pack(side="right", padx=6, pady=4)
+        self.banner.withdraw()
         self._drag = (0, 0)
         self.timer_label.bind("<Button-1>", lambda e: setattr(self, "_drag", (e.x, e.y)))
         self.timer_label.bind("<B1-Motion>", self._move_timer)
@@ -226,7 +265,9 @@ class LockScreen:
 
     # ---------------------------------------------------------------- display
     def keep_on_top(self):
-        if self.state != "unlocked":
+        if self.state == "covered" and self.through:
+            self.root.lift()  # stays above everything, without taking the keyboard from what's behind
+        elif self.state != "unlocked":
             self.root.deiconify()
             self.root.geometry(self.full_geometry)
             self.root.lift()
@@ -241,7 +282,62 @@ class LockScreen:
                 pass
         else:
             self.timer.lift()
+        if self.banner.winfo_ismapped():
+            self.banner.lift()
         self.root.after(400, self.keep_on_top)
+
+    # --------------------------------------------------------- remote control
+    def show_covered(self, ready: bool) -> None:
+        """The PC is open only for an approved remote control: the lock screen stays up for whoever is here."""
+        if self.state != "covered":
+            self.show_locked()
+            self.state = "covered"
+            for w in (self.note_frame, self.kids_frame, self.master_link, self.form, self.reason):
+                w.pack_forget()
+            self.subtitle.config(text="ההורים עובדים עכשיו על המחשב מרחוק.\n"
+                                      "העכבר והמקלדת כאן לא פעילים. לעצירה: 3 פעמים Esc")
+        if ready != self.through:
+            if ready:
+                self.through = let_through(self.root, True)
+                if self.through:
+                    ensure_desktop()
+                else:
+                    let_through(self.root, False)
+                    self.message.config(text="אי אפשר לעבוד מאחורי מסך הנעילה בגרסת ה-Windows הזאת")
+            else:
+                self.close_cover()
+
+    def close_cover(self) -> None:
+        if self.through:
+            self.through = False
+            let_through(self.root, False)
+
+    def show_banner(self, on: bool) -> None:
+        if on and not self.banner.winfo_ismapped():
+            self.banner.deiconify()
+            self.banner.update_idletasks()
+            self.banner.geometry(f"+{(self.root.winfo_screenwidth() - self.banner.winfo_width()) // 2}+0")
+        elif not on and self.banner.winfo_ismapped():
+            self.banner.withdraw()
+
+    def report_texts(self) -> None:
+        """Tell the remote control what is written here and where: Windows can't read this window's texts.
+        What someone typed is never sent, only that the field isn't empty."""
+        items = []
+
+        def walk(w):
+            for c in w.winfo_children():
+                if isinstance(c, tk.Toplevel) or not c.winfo_ismapped():
+                    continue
+                kind = {"Label": "Text", "Button": "Button", "Entry": "Edit"}.get(c.winfo_class())
+                name = ("(מלא)" if c.get() else "(ריק)") if kind == "Edit" else c.cget("text") if kind else ""
+                if kind and name:
+                    items.append({"type": kind, "name": name, "x": c.winfo_rootx() + c.winfo_width() // 2,
+                                  "y": c.winfo_rooty() + c.winfo_height() // 2})
+                walk(c)
+
+        walk(self.root)
+        call("POST", "/lock_texts", {"items": items, "screen_width": self.root.winfo_screenwidth()})
 
     def _move_timer(self, e):
         x = self.timer.winfo_x() + e.x - self._drag[0]
@@ -271,6 +367,7 @@ class LockScreen:
                     row=i // 3, column=2 - i % 3, padx=8, pady=8, ipady=10)
 
     def show_locked(self, note: str = ""):
+        self.close_cover()
         self.state = "locked"
         self.request_id = None
         self.timer.withdraw()
@@ -487,12 +584,16 @@ class LockScreen:
         if st is None:
             # Agent not answering. A single miss happens when the PC is busy (a browser starting up),
             # so only lock after about half a minute of silence. The agent's own watchdog is at 45s.
-            if self.state == "unlocked" and self.fails >= 3:
+            if self.state == "covered":
+                self.show_locked()
+            elif self.state == "unlocked" and self.fails >= 3:
                 self.end_session("אין חיבור לשומר המחשב")
                 self.show_locked()
         elif st.get("background"):
             # Someone else is at the screen now; this kid's session waits, locked, in the background.
-            if self.state == "unlocked":
+            if self.state == "covered":
+                self.show_locked()
+            elif self.state == "unlocked":
                 self.end_session("🔄 הוחלף משתמש")
                 self.show_locked()
         elif st.get("exempt"):
@@ -501,9 +602,15 @@ class LockScreen:
             return
         else:
             session = st.get("session")
+            covered = bool(session and session.get("covered"))
+            if covered:
+                self.show_covered(bool(session.get("ready")))
+                session = None
+            elif not session and self.state == "covered":
+                self.show_locked()
             if session and self.state != "unlocked":
                 self.show_unlocked(session)
-            elif not session and self.state == "unlocked":
+            elif not session and not covered and self.state == "unlocked":
                 # Plenty of time was left a moment ago: a parent locked it, the timer didn't run out.
                 self.end_session("⏰ הזמן נגמר" if self.remaining <= 15 else "🔒 אבא/אמא נעלו את המחשב")
                 self.show_locked()
@@ -515,10 +622,15 @@ class LockScreen:
                     self.show_locked()
             if session and self.state == "unlocked":
                 self.update_timer(session, st.get("extend_pending"))
-            elif (self.state == "locked" and not self.user_var.get()
+            elif (self.state == "locked" and not covered and not self.user_var.get()
                   and time.time() - self.last_kids_refresh > (10 if self.offline else 60)):
                 self.show_locked(self.message.cget("text"))  # pick up new kids / password setting
-        self.root.after(2000, self.poll)
+        remote = bool(st and st.get("remote") and not st.get("background"))
+        self.show_banner(remote and self.state != "covered")
+        if remote and self.state != "unlocked" and not self.through:
+            self.report_texts()
+        # Quicker while covered: when the control ends, the screen must be a real lock again at once.
+        self.root.after(700 if self.state == "covered" else 2000, self.poll)
 
     def end_session(self, why: str):
         self.lock_reason = f"{why} ({time.strftime('%H:%M')})"

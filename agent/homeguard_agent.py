@@ -14,6 +14,7 @@ import json
 import logging
 import logging.handlers
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -100,12 +101,21 @@ class Agent:
         self.admins: dict[str, bool] = {}
         self.unhardened: set[str] = set()
         self.console_since = 0.0  # when whoever is at the screen signed in (user_since also moves on logoff)
+        self.helper = None          # the running remote-control helper (winctl.Running)
+        self.helper_control = ""    # which control it was started for
+        self.helper_secret = ""     # proves a local report comes from the helper
+        self.helper_blocking = 0.0  # when it last said the physical mouse and keyboard are blocked
+        self.helper_stop = ""       # the control someone at the PC asked to stop
+        self.lock_texts: dict = {}  # what the lock screen shows, for the helper
+        self.pair_after = 0.0
+        self.config_path = ""
         app = os.path.dirname(os.path.abspath(__file__))
         exe = sys.executable
         if exe.lower().endswith("python.exe"):
             exe = exe[:-len("python.exe")] + "pythonw.exe"
         self.app_dir = app
         self.lock_cmd = f'"{exe}" "{os.path.join(app, "lockscreen.pyw")}"'
+        self.helper_cmd = f'"{exe}" "{os.path.join(app, "remote_helper.py")}"'
 
     # ------------------------------------------------------------ server calls
     def _call(self, method: str, path: str, body: dict | None = None, params: dict | None = None):
@@ -436,6 +446,72 @@ class Agent:
             except Exception:
                 log.exception("lockscreen guard failed")
 
+    # -------------------------------------------------------- remote control
+    def remote_control(self) -> str:
+        """The id of an approved remote control of this PC, or '' (also when the server is out of reach)."""
+        with self.lock:
+            if time.time() - self.state_time > 60:
+                return ""
+            return str((self.server_state or {}).get("remote") or "")
+
+    def remote_pair(self) -> None:
+        """Get this PC's own key once. Commands are obeyed only if signed with it."""
+        with self.lock:
+            paired = (self.server_state or {}).get("remote_paired")
+        path = self._data_path("remote.key")
+        if paired is None or not path or time.time() < self.pair_after:
+            return  # an older server, or tried a moment ago
+        if paired and os.path.exists(path):
+            return
+        self.pair_after = time.time() + (3600 if paired else 60)
+        res = self.server("POST", "/api/remote/pair", {"pc": self.cfg["pc_name"]})
+        if res and res.get("ok"):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(res["key"])
+            log.info("remote control: this PC has its key")
+        else:
+            log.warning("remote control: no key (%s)", (res or {}).get("error", "no answer"))
+
+    def remote_step(self) -> None:
+        """Keep the helper running in the session at the screen while a control is approved, and only then."""
+        control = self.remote_control()
+        sid, _ = winctl.console_session()
+        if self.helper and (not self.helper.alive() or self.helper_control != control
+                            or self.helper.session_id != sid):
+            self.helper.end()
+            self.helper, self.helper_blocking = None, 0.0
+        if not control or self.helper or sid is None or control == self.helper_stop:
+            return
+        self.helper_secret = secrets.token_urlsafe(24)
+        self.helper_control = control
+        self.helper = winctl.launch_as_system(
+            sid, f'{self.helper_cmd} --config "{self.config_path}" --control={control} '
+                 f'--secret={self.helper_secret}', self.app_dir)
+        log.info("remote control: helper %s in session %s", "started" if self.helper else "NOT started", sid)
+
+    def remote_watch(self) -> None:
+        while True:
+            try:
+                self.remote_pair()
+                self.remote_step()
+            except Exception:
+                log.exception("remote control failed")
+            time.sleep(1)
+
+    def helper_report(self, body: dict) -> dict:
+        if not self.helper_secret or not secrets.compare_digest(str(body.get("secret", "")).encode(),
+                                                                self.helper_secret.encode()):
+            return {"ok": False}
+        self.helper_blocking = time.time() if body.get("blocking") else 0.0
+        return {"ok": True, "stop": bool(self.helper_control) and self.helper_stop == self.helper_control}
+
+    def for_lock_screen(self, session: dict | None) -> dict | None:
+        """A session opened for a remote control stays covered by the lock screen. `ready`: the physical mouse
+        and keyboard are blocked, so the lock screen may let the helper's clicks through to what's behind it."""
+        if session and session.get("covered"):
+            return {**session, "ready": time.time() - self.helper_blocking < 4}
+        return session
+
     def network_watch(self) -> None:
         """Log the network, firewall and real reachability whenever they change, so a "no internet" report
         can be traced to its cause (no address yet, firewall still closed, names not resolving...)."""
@@ -602,7 +678,8 @@ class Agent:
         with self.lock:
             st = self.server_state or {}
         return {"user": self.user, "exempt": bool(self.user) and self.is_exempt(self.user),
-                "session": self.session_for(self.user), "extend_pending": st.get("extend_pending", False),
+                "session": self.for_lock_screen(self.session_for(self.user)), "remote": bool(self.remote_control()),
+                "extend_pending": st.get("extend_pending", False),
                 "server_online": self.server_online, "pc": self.cfg["pc_name"]}
 
     def run(self) -> None:
@@ -621,6 +698,7 @@ class Agent:
         threading.Thread(target=local.serve_forever, daemon=True).start()
         threading.Thread(target=self.lockscreen_guard, daemon=True).start()
         threading.Thread(target=self.network_watch, daemon=True).start()
+        threading.Thread(target=self.remote_watch, daemon=True).start()
         if self.cfg["diag_upload"]:
             threading.Thread(target=self.diag_upload, daemon=True).start()
         log.info("agent running for pc %s", self.cfg["pc_name"])
@@ -654,6 +732,8 @@ def make_local_handler(agent: Agent):
             qs = {k: v[0] for k, v in parse_qs(u.query).items()}
             if u.path == "/state":
                 self._send(agent.local_state(qs.get("user", ""), qs.get("sid", "")))
+            elif u.path == "/lock_texts":
+                self._send(agent.lock_texts)
             elif u.path == "/kids":
                 agent.last_heartbeat = time.time()
                 self._send(agent.server("GET", "/api/kids") or {"kids": [], "require_password": True, "offline": True})
@@ -672,9 +752,12 @@ def make_local_handler(agent: Agent):
                 body = json.loads(self.rfile.read(length) or b"{}")
             except ValueError:
                 body = {}
+            path = urlparse(self.path).path
+            if path == "/remote_helper":  # not the lock screen: no heartbeat
+                self._send(agent.helper_report(body))
+                return
             agent.last_heartbeat = time.time()
             pc = agent.cfg["pc_name"]
-            path = urlparse(self.path).path
             if path == "/login":
                 res = agent.server("POST", "/api/login", {"pc": pc, "username": body.get("username", ""),
                                                           "password": body.get("password", ""),
@@ -697,6 +780,12 @@ def make_local_handler(agent: Agent):
                 self._send({"ok": True})
             elif path == "/extend":
                 self._send(agent.server("POST", "/api/extend", {"pc": pc}) or {"ok": False, "error": "אין חיבור"})
+            elif path == "/lock_texts":
+                agent.lock_texts = {**body, "at": time.time()}
+                self._send({"ok": True})
+            elif path == "/remote_stop":  # anyone at the PC may stop a control; nobody can start one from here
+                agent.helper_stop = agent.remote_control()
+                self._send({"ok": True})
             elif path == "/switch":
                 sid = body.get("sid")
                 if isinstance(sid, int):
@@ -728,6 +817,7 @@ def main() -> None:
         return
     agent = Agent(cfg)
     agent.log_path = handler.baseFilename
+    agent.config_path = os.path.abspath(cfg_path)
     agent.run()
 
 

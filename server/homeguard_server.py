@@ -440,6 +440,12 @@ class HomeGuard:
         self.menu_state: dict[int, dict] = {}  # chat -> choices so far in the button menu
         self.activity_sent: dict[str, float] = {}  # device -> last "used while locked" alert
         self.web = WebAdmin(self)
+        self.remote = None  # remote control of the PCs (remote_control.py); without the file everything else works
+        try:
+            from remote_control import RemoteControl
+            self.remote = RemoteControl(self)
+        except ImportError:
+            log.warning("remote_control.py is missing next to the server: no remote control")
 
     # ---- messaging helpers
     def owner(self) -> int:
@@ -596,12 +602,22 @@ class HomeGuard:
         rid = self._access_request(pc, name, f"🧒 {kid['display']} מבקש/ת להיכנס למחשב '{pc}' ({hhmm(now)})", note)
         return {"ok": True, "request_id": rid, "display": kid["display"]}
 
+    @staticmethod
+    def mode_name(mode: str) -> str:
+        return MODES.get(mode, mode)
+
+    def by_remote(self, session) -> bool:
+        """This session was opened for a remote control: it ends with it, and can't be extended or changed."""
+        return bool(self.remote and session and self.remote.is_remote(session))
+
     def rerequest(self, pc: str, note: str = "") -> dict:
         """A kid who is already in asks for different access (mode/time). The current session goes on
         until a parent answers, and a "no" leaves it as it is."""
         s = self.db.active_session(pc)
         if not s or s["ends"] <= time.time():
             return {"ok": False, "error": "אין זמן פעיל"}
+        if self.by_remote(s):
+            return {"ok": False, "error": "המחשב פתוח עכשיו לשליטה מרחוק"}
         k = self.db.kid(s["kid"])
         if k and k["role"] == "master":
             return {"ok": False, "error": "חשבון מאסטר לא צריך אישור"}
@@ -719,6 +735,8 @@ class HomeGuard:
         s = self.db.active_session(pc)
         if not s or s["ends"] <= time.time():
             return {"ok": False, "error": "אין זמן פעיל"}
+        if self.by_remote(s):
+            return {"ok": False, "error": "המחשב פתוח עכשיו לשליטה מרחוק"}
         d = normalize_domain(domain)
         if not valid_domain(d):
             return {"ok": False, "error": "כתובת אתר לא תקינה"}
@@ -751,7 +769,8 @@ class HomeGuard:
         session = None
         if s and s["ends"] > now:
             session = {"id": s["id"], "kid": s["kid"], "display": self.db.kid_display(s["kid"]),
-                       "mode": s["mode"], "remaining": int(s["ends"] - now), "unlimited": s["ends"] >= FOREVER}
+                       "mode": s["mode"], "remaining": int(s["ends"] - now), "unlimited": s["ends"] >= FOREVER,
+                       "covered": self.by_remote(s)}  # open only for a remote control: the lock screen stays up
         pending_ext = bool(s and self.db.q(
             "SELECT 1 FROM requests WHERE kind='extend' AND session_id=? AND status='pending'", (s["id"],)))
         access_pending = bool(s and self.db.q(
@@ -765,6 +784,7 @@ class HomeGuard:
                 "apps_blocked": [r["pkg"] for r in self.db.q("SELECT pkg FROM apps WHERE rule='blocked'")],
                 "apps_always": [r["pkg"] for r in self.db.q("SELECT pkg FROM apps WHERE rule='always'")],
                 "apps_free": [r["pkg"] for r in self.db.q("SELECT pkg FROM apps WHERE rule='free'")],
+                **({"remote": self.remote.hint(pc), "remote_paired": self.remote.paired(pc)} if self.remote else {}),
                 "apps_nonet": [],  # rule retired; kept empty for app versions up to 8
                 "update_seq": int(self.db.setting("update_seq", "0")),
                 "server_time": now}
@@ -839,6 +859,8 @@ class HomeGuard:
         s = self.db.active_session(pc)
         if not s:
             return {"ok": False, "error": "אין זמן פעיל"}
+        if self.by_remote(s):
+            return {"ok": False, "error": "המחשב פתוח עכשיו לשליטה מרחוק"}
         if self.db.q("SELECT 1 FROM requests WHERE kind='extend' AND session_id=? AND status='pending'", (s["id"],)):
             return {"ok": True}
         rid = self.db.x("INSERT INTO requests (kind, pc, kid, created, session_id) VALUES ('extend',?,?,?,?)",
@@ -971,19 +993,20 @@ class HomeGuard:
 
     def lock(self, pc: str) -> bool:
         s = self.db.active_session(pc)
+        controlled = bool(self.remote and self.remote.stop(pc, "המחשב ננעל"))
         self.db.end_sessions(pc)
-        return bool(s)
+        return bool(s) or controlled
 
     def lock_kid(self, username: str) -> list[str]:
         pcs = [s["pc"] for s in self.db.q("SELECT DISTINCT pc FROM sessions WHERE kid=? AND active=1",
                                           (username.lower(),))]
         for pc in pcs:
-            self.db.end_sessions(pc)
+            self.lock(pc)
         return pcs
 
     def extend(self, pc: str, minutes: int) -> bool:
         s = self.db.active_session(pc)
-        if not s:
+        if not s or self.by_remote(s):
             return False
         self.db.set_session_end(s["id"], max(s["ends"], time.time()) + minutes * 60)
         return True
@@ -1010,6 +1033,8 @@ class HomeGuard:
     # ---- background: expire sessions and send warnings
     def tick(self) -> None:
         now = time.time()
+        if self.remote:
+            self.remote.tick()  # first: it reports the end of its own session
         for s in self.db.q("SELECT * FROM sessions WHERE active=1"):
             if s["ends"] <= now:
                 self.db.x("UPDATE sessions SET active=0 WHERE id=?", (s["id"],))
@@ -1086,6 +1111,8 @@ class HomeGuard:
             answer = self.menu_callback(chat, data, cq.get("message"), who)
         elif data.startswith(("cu:", "cx:", "cs:")):
             answer = self.ask_custom_time(chat, data)
+        elif data.startswith("rc:"):
+            answer = self.remote.tap(data, chat, who) if self.remote else "לא זמין"
         elif data.startswith("lk:"):
             pc = data[3:]
             answer = "ננעל" if self.lock(pc) else "כבר נעול"
@@ -1222,6 +1249,8 @@ class HomeGuard:
             count = int(arg) if arg.isdigit() else 20
             for chunk in self.history_text(max(1, min(count, 200))):
                 self.reply(chat, chunk)
+        elif cmd == "/remote":
+            self.reply(chat, self.remote_command(arg))
         elif cmd == "/audit":
             self.reply(chat, "🔎 בודק את ההודעות מהשבוע האחרון...")
             checked, gone = self.audit()
@@ -1623,6 +1652,24 @@ class HomeGuard:
                 f"🤖 כניסת ילדים: {'רק בבקשה בבוט' if only else 'עם סיסמה' if pw else 'בחירת שם'}\n"
                 f"⏳ המתנה לפני בקשה חדשה: {c} דק' אחרי ביטול, {d} דק' אחרי \"לא\"")
         self.show(chat, msg, text, kb + [self.nav()])
+
+    # ---- remote control (see remote_control.py)
+    def remote_command(self, arg: str) -> str:
+        if not self.remote:
+            return "שליטה מרחוק לא מותקנת בשרת."
+        word, _, pc = arg.partition(" ")
+        if word == "stop":
+            stopped = [p["name"] for p in self.db.q("SELECT name FROM pcs")
+                       if self.remote.stop(p["name"], "נעצר מהבוט")]
+            return "🛑 נעצר: " + ", ".join(stopped) if stopped else "אין שליטה מרחוק פעילה."
+        if word == "reset" and pc.strip():
+            self.remote.unpair(pc.strip())
+            return f"המפתח של '{pc.strip()}' אופס. המחשב יקבל מפתח חדש תוך כמה דקות."
+        st = self.remote.status("")
+        ready = ", ".join(st["ready_pcs"]) or "אין עדיין"
+        return (f"🕹 שליטה מרחוק\nמחשבים מוכנים: {ready}\n"
+                "כל שליטה מתחילה רק אחרי לחיצה שלך על ✅ כאן.\n"
+                "/remote stop – לעצור מיד\n/remote reset <מחשב> – מפתח חדש, אחרי התקנה מחדש של המחשב")
 
     # ---- learning goals from the לימודים app (see learning_goals.py)
     def learning(self):
@@ -2035,6 +2082,9 @@ HELP = """🛡️ HomeGuard – הכי פשוט: /menu או הכפתור "🏠 �
 /learn hour 20 – באיזו שעה לשלוח את הסיכום · /learn off – לכבות
 את היעדים קובעים באפליקציה: אזור הורים ← פירוט ויעדים
 
+🕹 שליטה מרחוק במחשב (מהשיחה עם Claude):
+/remote – אילו מחשבים מוכנים · /remote stop – לעצור מיד
+
 📜 היסטוריה:
 /history [מספר] – האירועים האחרונים, גם אם ההודעות נמחקו מהצ'אט
 /audit – בדיקת התאמה עכשיו: האם נמחקו הודעות של הבוט (נבדק גם אוטומטית כל חצי שעה)
@@ -2145,7 +2195,7 @@ def make_handler(hg: HomeGuard):
                     self._admin_json(403, {"error": "forbidden"})
                     return
                 length = int(self.headers.get("Content-Length", "0") or 0)
-                if length > 65536:
+                if length > 65536 or length < 0:
                     self._admin_json(413, {"error": "too large"})
                     return
                 try:
@@ -2159,6 +2209,20 @@ def make_handler(hg: HomeGuard):
                     res = hg.web.login(str(body.get("password", "")), self._ip(), self.headers.get("User-Agent", ""))
                     self._admin_json(200, res, cookie=res.get("token") if res.get("ok") else None)
                     return
+            if method == "GET" and path.startswith("/admin/shot/"):
+                # The link is the permission: random, works once, for two minutes.
+                png = hg.remote.take_shot(path[len("/admin/shot/"):]) if hg.remote else None
+                if not png:
+                    self._admin_json(404, {"error": "הקישור כבר לא בתוקף"})
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(png)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(png)
+                return
             tok = self._admin_token()
             # The page marks requests made while the parent is using it; background refreshes aren't marked.
             sess = hg.web.session(tok, active=self.headers.get("X-HG-Active") == "1")
@@ -2182,6 +2246,8 @@ def make_handler(hg: HomeGuard):
             elif method == "POST" and path == "/admin/api/logout":
                 hg.web.logout(tok)
                 self._admin_json(200, {"ok": True}, cookie="")
+            elif method == "POST" and path == "/admin/api/remote" and hg.remote:
+                self._admin_json(200, hg.remote.handle(body))
             elif method == "POST" and path == "/admin/api/action":
                 try:
                     res = hg.web.action(body, sess["id"])
@@ -2221,6 +2287,20 @@ def make_handler(hg: HomeGuard):
             if not self._auth():
                 return
             length = int(self.headers.get("Content-Length", "0") or 0)
+            if urlparse(self.path).path == "/api/remote/poll" and hg.remote:
+                if not 0 <= length <= 20_000_000:
+                    self._send(413, {"error": "too large"})
+                    return
+                qs = parse_qs(urlparse(self.path).query)
+                code, body, sig = hg.remote.poll(qs.get("pc", [""])[0], self.rfile.read(length),
+                                                 self.headers.get("X-Remote-Sig", ""))
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Remote-Sig", sig)
+                self.end_headers()
+                self.wfile.write(body)
+                return
             try:
                 body = json.loads(self.rfile.read(length) or b"{}")
             except json.JSONDecodeError:
@@ -2254,6 +2334,8 @@ def make_handler(hg: HomeGuard):
             elif path == "/api/diag":
                 hg.save_diag(pc, str(body.get("text", ""))[:300_000])
                 self._send(200, {"ok": True})
+            elif path == "/api/remote/pair" and hg.remote:
+                self._send(200, hg.remote.pair(pc))
             elif path == "/api/notice":
                 hg.notify(str(body.get("text", ""))[:500] or f"הודעה מ-{pc}")
                 self._send(200, {"ok": True})

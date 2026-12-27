@@ -1,0 +1,253 @@
+"""Remote control on a real Windows desktop (run by .github/workflows/tests.yml; needs an administrator).
+
+    python tests/windows_remote_test.py
+
+Starts the real server (with a pretend Telegram), the real lock screen, and the agent's remote-control part as
+SYSTEM. The agent's firewall, DNS and account changes are left out: they would cut the machine off.
+"""
+import ctypes
+import json
+import os
+import subprocess
+import sys
+import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [os.path.join(ROOT, "server"), os.path.join(ROOT, "agent"), os.path.join(ROOT, "tests")]
+WORK = os.path.join(os.environ.get("ProgramData", "."), "HomeGuardTest")
+SHOTS = os.path.join(ROOT, "windows-shots")
+PORT, LOCAL = 18800, 8765
+BG = (0x1D, 0x24, 0x33)  # the lock screen's color
+
+
+def agent_main():
+    """Runs as SYSTEM: the parts of the agent that the remote control uses."""
+    import logging
+    import threading
+    from http.server import ThreadingHTTPServer
+    import homeguard_agent as ha
+    with open(os.path.join(WORK, "agent.json"), encoding="utf-8") as f:
+        cfg = {**ha.DEFAULT_CONFIG, **json.load(f)}
+    logging.basicConfig(level=logging.INFO, filename=os.path.join(WORK, "agent.log"),
+                        format="%(asctime)s %(levelname)s %(message)s")
+    agent = ha.Agent(cfg)
+    agent.log_path = os.path.join(WORK, "agent.log")
+    agent.config_path = os.path.join(WORK, "agent.json")
+    srv = ThreadingHTTPServer(("127.0.0.1", LOCAL), ha.make_local_handler(agent))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=agent.remote_watch, daemon=True).start()
+    while True:
+        sid, user = ha.winctl.console_session()
+        agent.session_id, agent.user = sid, user
+        st = agent.server("GET", "/api/state", params={"pc": cfg["pc_name"], "user": user})
+        if st is not None:
+            with agent.lock:
+                agent.server_state, agent.state_time = st, time.time()
+        time.sleep(2)
+
+
+class Fail(Exception):
+    pass
+
+
+def main():
+    import http.server
+    import threading
+    import homeguard_agent  # noqa: F401  (import errors show here, not in the SYSTEM task)
+    import homeguard_server as hs
+    import winctl
+    from test_homeguard import FakeTelegram
+    # The test plays the parent, whose decisions are clicks in Telegram
+    os.makedirs(WORK, exist_ok=True)
+    os.makedirs(SHOTS, exist_ok=True)
+    for name in os.listdir(WORK):
+        os.remove(os.path.join(WORK, name))
+    cfg = dict(hs.DEFAULT_CONFIG, parent_chat_ids=[1], agent_token="test", port=PORT, db=os.path.join(WORK, "db"))
+    hg = hs.HomeGuard(cfg, hs.DB(cfg["db"]), FakeTelegram())
+    hg.db.add_kid("noam", "1234", "Noam")
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), hs.make_handler(hg))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    with open(os.path.join(WORK, "agent.json"), "w", encoding="utf-8") as f:
+        json.dump({"server_url": f"http://127.0.0.1:{PORT}", "agent_token": "test", "pc_name": "pc1",
+                   "kid_desktops": False}, f)
+    print("screen session:", winctl.console_session(), "mine:", winctl.my_session())
+
+    task = f'\\"{sys.executable}\\" \\"{os.path.abspath(__file__)}\\" agent'
+    subprocess.run(f'schtasks /create /f /tn HGTest /sc once /st 00:00 /ru SYSTEM /rl HIGHEST /tr "{task}"',
+                   check=True)
+    subprocess.run("schtasks /run /tn HGTest", check=True)
+    lock = subprocess.Popen([sys.executable, os.path.join(ROOT, "agent", "lockscreen.pyw")])
+    results = []
+
+    def chat(op, **body):
+        return hg.remote.handle({"op": op, "pc": "pc1", **body})
+
+    def do(action, **body):
+        started = time.time()
+        res = chat("do", action=action, **body)
+        shown = {k: v for k, v in res.items() if k not in ("items", "windows")}
+        print(f"   {action} {body} -> {json.dumps(shown, ensure_ascii=True)} ({time.time() - started:.1f}s)")
+        return res
+
+    def good(res):
+        if not res.get("ok"):
+            raise Fail(res)
+        return res
+
+    def until(what, fn, seconds=20):
+        end = time.time() + seconds
+        while time.time() < end:
+            res = fn()
+            if res:
+                return res
+            time.sleep(0.4)
+        raise Fail(f"waited {seconds}s for: {what}")
+
+    def shot(name, res):
+        with urllib.request.urlopen(f"http://127.0.0.1:{PORT}" + res["image_url"], timeout=10) as r:
+            data = r.read()
+        with open(os.path.join(SHOTS, name + ".png"), "wb") as f:
+            f.write(data)
+
+    def pixel_share(name):
+        """How much of a saved screenshot has the lock screen's color."""
+        import zlib
+        with open(os.path.join(SHOTS, name + ".png"), "rb") as f:
+            d = f.read()
+        w = int.from_bytes(d[16:20], "big")
+        n = int.from_bytes(d[33:37], "big")
+        raw = zlib.decompress(d[41:41 + n])
+        row = w * 3 + 1
+        px = [raw[y * row + 1 + x * 3:y * row + 4 + x * 3] for y in range(0, len(raw) // row, 9)
+              for x in range(0, w, 9)]
+        return sum(p == bytes(BG) for p in px) / len(px), len(set(px))
+
+    def start(**body):
+        print("  ", chat("start", **body))
+        hg.remote.tap(f"rc:ok:{hg.remote.controls['pc1'].id}", 1, "test")
+        until("the helper to connect", lambda: chat("status").get("pc_connected"), 30)
+
+    def lock_window():
+        u = ctypes.windll.user32
+        u.FindWindowW.restype = ctypes.c_void_p
+        hwnd = u.FindWindowW(None, "HomeGuard")
+        affinity = ctypes.c_uint()
+        u.GetWindowDisplayAffinity(ctypes.c_void_p(hwnd), ctypes.byref(affinity))
+        style = u.GetWindowLongW(ctypes.c_void_p(hwnd), -20)
+        return {"visible": bool(u.IsWindowVisible(ctypes.c_void_p(hwnd))), "through": bool(style & 0x20),
+                "topmost": bool(style & 8), "hidden_from_capture": affinity.value == 0x11}
+
+    def check(name, fn):
+        print("==", name, flush=True)
+        try:
+            fn()
+            results.append((name, "ok"))
+        except Exception as e:  # noqa: BLE001
+            results.append((name, f"FAILED: {type(e).__name__}: {str(e)[:600]}"))
+        print("  ", results[-1][1].encode("ascii", "backslashreplace").decode(), flush=True)
+
+    def locked_screen():
+        start()
+        res = until("the lock screen's texts", lambda: (r := do("screen")).get("items") and r)
+        shot("1-locked", res)
+        assert res["showing"] == "homeguard_lock", res["showing"]
+        assert any(i["name"] == "Noam" and i["type"] == "Button" for i in res["items"]), res["items"]
+        assert pixel_share("1-locked")[0] > 0.5, pixel_share("1-locked")
+
+    def locked_refuses_programs():
+        assert not do("open", target="notepad")["ok"]
+
+    def press_name_asks_only():
+        items = good(do("screen"))["items"]
+        b = next(i for i in items if i["name"] == "Noam")
+        good(do("click", x=b["x"], y=b["y"]))
+        until("a request to the parents", lambda: hg.db.q("SELECT 1 FROM requests WHERE status='pending'"))
+        assert hg.state("pc1")["session"] is None
+        hg.db.x("UPDATE requests SET status='cancelled'")
+        chat("stop")
+
+    def behind_the_lock():
+        start(open="full")
+        until("the lock screen to let through", lambda: lock_window()["through"], 30)
+        print("  ", lock_window())
+        assert lock_window() == {"visible": True, "through": True, "topmost": True, "hidden_from_capture": True}
+        good(do("open", target="notepad"))
+        until("notepad", lambda: "otepad" in do("screen", image=False).get("window", ""), 40)
+        res = good(do("screen"))
+        shot("2-behind", res)
+        assert res["showing"] == "desktop", res
+        edit = next(i for i in res["items"] if i["type"] in ("Edit", "Document"))
+        good(do("click", x=edit["x"], y=edit["y"]))
+        good(do("type", text="shalom שלום 123"))
+        time.sleep(1)
+        shot("3-typed", good(do("screen")))
+        assert pixel_share("3-typed")[0] < 0.2, pixel_share("3-typed")
+        good(do("key", keys="ctrl+a"))
+        good(do("key", keys="ctrl+c"))
+        time.sleep(0.5)
+        got = subprocess.run(["powershell", "-NoProfile", "-Command",
+                              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Get-Clipboard -Raw"],
+                             capture_output=True).stdout.decode("utf-8", "replace").strip()
+        assert got == "shalom שלום 123", got
+
+    def helper_crash():
+        subprocess.run(["powershell", "-NoProfile", "-Command",
+                        "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*remote_helper.py*' -and "
+                        "$_.Name -like 'python*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"])
+        until("a real lock again after the helper died", lambda: not lock_window()["through"], 10)
+        until("a new helper", lambda: do("wait", seconds=1)["ok"], 40)
+        until("the lock screen to let through again", lambda: lock_window()["through"], 20)
+
+    def windows_screen():
+        ctypes.windll.user32.LockWorkStation()
+        res = until("Windows' own screen", lambda: (r := do("screen")).get("showing") == "windows" and r, 25)
+        shot("4-windows", res)
+        assert pixel_share("4-windows")[1] > 1, "an empty picture"
+        good(do("key", keys="space"))
+        time.sleep(2)
+        res = good(do("screen"))
+        shot("5-windows-after-space", res)
+        print("  ", json.dumps(res["items"], ensure_ascii=True)[:1500])
+
+    def ends_locked():
+        chat("stop")
+        until("a real lock", lambda: lock_window() == {"visible": True, "through": False, "topmost": True,
+                                                       "hidden_from_capture": False}, 15)
+        time.sleep(6)
+        out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                              "@(Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like "
+                              "'*remote_helper.py*' -and $_.Name -like 'python*' }).Count"],
+                             capture_output=True, text=True).stdout.strip()
+        assert out == "0", f"{out} helpers left"
+
+    try:
+        until("the PC's key", lambda: hg.remote.paired("pc1"), 40)
+        for name, fn in (("the lock screen is seen, with its texts", locked_screen),
+                         ("a locked PC opens no programs", locked_refuses_programs),
+                         ("pressing a kid's name only asks the parents", press_name_asks_only),
+                         ("working behind the lock screen", behind_the_lock),
+                         ("a crashed helper: locked at once, then back", helper_crash),
+                         ("the end of a control is a real lock", ends_locked),
+                         ("Windows' own lock and sign-in screen", lambda: (start(open="full"), windows_screen())),
+                         ("nothing is left running", lambda: (chat("stop"), time.sleep(1), ends_locked()))):
+            check(name, fn)
+    except Fail as e:
+        results.append(("starting", f"FAILED: {e}"))
+    finally:
+        lock.kill()
+        subprocess.run("schtasks /end /tn HGTest")
+        subprocess.run("schtasks /delete /f /tn HGTest")
+        for name in ("agent.log", "remote.log"):
+            path = os.path.join(WORK, name)
+            print(f"---- {name}")
+            if os.path.exists(path):
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    print(f.read()[-5000:].encode("ascii", "backslashreplace").decode())
+    print("\n".join(f"{r:>8}  {n}" if r == "ok" else f"{n}: {r}" for n, r in results)
+          .encode("ascii", "backslashreplace").decode())
+    sys.exit(any(r != "ok" for _, r in results))
+
+
+if __name__ == "__main__":
+    agent_main() if sys.argv[1:] == ["agent"] else main()
