@@ -19,8 +19,13 @@ class AdminReceiver : DeviceAdminReceiver() {
 
         // No VPN changes, no safe mode, no extra users, and no factory reset from Settings
         // (a reset would wipe HomeGuard; parents first use "remove protection" in the setup screen).
+        // No installing apps from files/browsers and no USB debugging: the app's signing key is in this
+        // public repo, so without these a modified HomeGuard could be installed over this one as an
+        // "update". HomeGuard's own self-update (PackageInstaller as device owner) is not affected.
         private val RESTRICTIONS = listOf(UserManager.DISALLOW_CONFIG_VPN, UserManager.DISALLOW_SAFE_BOOT,
-            UserManager.DISALLOW_ADD_USER, UserManager.DISALLOW_FACTORY_RESET)
+            UserManager.DISALLOW_ADD_USER, UserManager.DISALLOW_FACTORY_RESET,
+            UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES, UserManager.DISALLOW_DEBUGGING_FEATURES) +
+            (if (Build.VERSION.SDK_INT >= 29) listOf(UserManager.DISALLOW_INSTALL_UNKNOWN_SOURCES_GLOBALLY) else emptyList())
 
         fun isOwner(ctx: Context): Boolean =
             ctx.getSystemService(DevicePolicyManager::class.java).isDeviceOwnerApp(ctx.packageName)
