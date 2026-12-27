@@ -256,7 +256,7 @@ def main():
             try:
                 print("   status:", chat("status"), "windows:", lock_window(), "pid:", sh(f"pidof {PKG}", check=False).strip())
                 print(sh("logcat -d -b main,system,crash,events | grep -iE 'homeguard|am_(kill|proc|crash|anr)"
-                         "|ANR in|FATAL' | grep -vE 'am_pss|NetworkStats' | grep -vE 'notification_|sysui_|CoreBack|InputManager' | tail -45", check=False)[:9000])
+                         "|ANR in|FATAL' | grep -vE 'am_pss|NetworkStats' | grep -vE 'notification_|sysui_|CoreBack|InputManager|AppsFilter|wm_task|input_focus' | cut -c1-190 | tail -170", check=False)[:26000])
                 monitor("failed-%d" % len(results))
             except Exception:  # noqa: BLE001
                 pass
@@ -495,6 +495,7 @@ def main():
         """After the app's process died the tablet may be open once, for a short while (a loaded emulator needs up to
         12 seconds). From then on it is locked. The old cover may still be there in the first pictures."""
         t, seen = time.time(), []
+        print("   from", sh("date +%T.%N").strip()[:12], "load", sh("cat /proc/loadavg").strip(), flush=True)
         while time.time() - t < 34:
             seen.append((round(time.time() - t, 1), monitor(name)["lock"] > 0.6))
         opened = [at for at, locked in seen if not locked]
@@ -619,6 +620,7 @@ def main():
         ("during a kid's own time", with_a_kid),
         ("the regular lock without the permission", without_the_permission),
         ("the server is gone", server_gone),
+        ("the app is updated, long after the start", update),
     ]
     # PART=1/3, 2/3 and 3/3 share the work between emulators.
     part, parts = map(int, os.environ.get("PART", "1/1").split("/"))
