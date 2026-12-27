@@ -89,8 +89,11 @@ class GuardService : Service() {
         // Lock right away (e.g. straight after a restart), before the server has even answered.
         FilterVpn.bypassApps = prefs.alwaysApps
         if (prefs.configured) {
-            AdminReceiver.harden(this) // also after an update, so new protections take effect without a cable
-            apply()
+            overlay?.show() // the picture comes only when this thread is free, so the slow rest is done elsewhere
+            background {
+                AdminReceiver.harden(this) // also after an update, so new protections take effect without a cable
+                apply()
+            }
         }
         startPolling()
         line = WakeLine(this).also { it.start() }
