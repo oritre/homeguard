@@ -134,6 +134,7 @@ def main():
     sh(f"dumpsys deviceidle whitelist +{PKG}")
     adb("shell", f"run-as {PKG} sh -c 'mkdir -p /data/user_de/0/{PKG}/shared_prefs && "
                  f"cat > /data/user_de/0/{PKG}/shared_prefs/homeguard.xml'", data=PREFS.encode())
+    sh(f"am force-stop {PKG}")  # it may already be running, with the empty settings from before
     sh("input keyevent WAKEUP; wm dismiss-keyguard")
     sh(f"am start -n {PKG}/.HomeGate")
     results, last_line = [], [""]
