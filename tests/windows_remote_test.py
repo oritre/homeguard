@@ -67,12 +67,6 @@ def probe_main():
                 f.write(rh.png(w, h, bits))
             dots = [bits[i:i + 3] for i in range(0, len(bits) - 4, 4 * 997)]
             out[name] = round(sum(d == bytes(reversed(BG)) for d in dots) / len(dots), 3)
-            import base64, collections
-            out[name + "-top"] = [(c.hex(), n) for c, n in collections.Counter(dots).most_common(3)]
-            k = 4
-            small = b"".join(bits[(yy * w + xx) * 4:(yy * w + xx) * 4 + 4] for yy in range(0, h - h % k, k) for xx in range(0, w - w % k, k))
-            with open(os.path.join(WORK, f"probe-{name}.b64"), "w") as f:
-                f.write(base64.b64encode(rh.png(w // k, h // k, small)).decode())
 
         look("desktop")
         rh.press([0x5B])
@@ -330,7 +324,6 @@ def main():
             got = json.load(f)
         print("  ", got)
         for name in ("desktop", "menu", "cover", "cover-menu"):
-            print("IMAGE", name, open(os.path.join(WORK, f"probe-{name}.b64")).read())
             src = os.path.join(WORK, f"probe-{name}.png")
             if os.path.exists(src):
                 shutil.move(src, os.path.join(SHOTS, f"6-{name}.png"))
