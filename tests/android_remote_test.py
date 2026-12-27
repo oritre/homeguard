@@ -254,8 +254,9 @@ def main():
     # ---------------------------------------------------------------- checks
     def not_ready_without_permission():
         until("the app to report", lambda: hg.db.q("SELECT 1 FROM pcs WHERE name='tab'"), 60)
+        until("the regular lock", lambda: lock_window()["lock"], 30)
+        time.sleep(6)  # the app's very first start: its window is there a moment before its first picture
         m = locked_now("0-locked", 30)
-        time.sleep(6)
         if hg.remote.paired("tab") or chat("start").get("ok"):
             raise Fail("ready before a parent turned it on")
         sh(f"settings put secure enabled_accessibility_services {SERVICE}; settings put secure accessibility_enabled 1")
