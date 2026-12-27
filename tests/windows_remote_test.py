@@ -144,7 +144,7 @@ def main():
     subprocess.run(f'schtasks /create /f /tn HGTest /sc once /st 00:00 /ru SYSTEM /rl HIGHEST /tr "{task}"',
                    check=True)
     subprocess.run("schtasks /run /tn HGTest", check=True)
-    lock = subprocess.Popen([sys.executable, os.path.join(ROOT, "agent", "lockscreen.pyw")])
+    lock = []
     results, last_line = [], [""]
 
     def chat(op, **body):
@@ -322,9 +322,7 @@ def main():
         print("  ", json.dumps(res["items"], ensure_ascii=False)[:1500])
 
     def above_the_start_menu():
-        """The last check: without the lock screen."""
-        lock.kill()
-        time.sleep(1)
+        """The first check, while there is no lock screen yet."""
         open(os.path.join(WORK, "probe.run"), "w").close()
         path = os.path.join(WORK, "probe.json")
         until("the probe", lambda: os.path.exists(path), 60)
@@ -351,6 +349,9 @@ def main():
 
     try:
         until("the PC's key", lambda: hg.remote.paired("pc1"), 40)
+        check("the cover is above the Start menu", above_the_start_menu)
+        lock.append(subprocess.Popen([sys.executable, os.path.join(ROOT, "agent", "lockscreen.pyw")]))
+        time.sleep(3)
         for name, fn in (("the lock screen is seen, with its texts", locked_screen),
                          ("a locked PC opens no programs", locked_refuses_programs),
                          ("pressing a kid's name only asks the parents", press_name_asks_only),
@@ -359,13 +360,13 @@ def main():
                          ("a crashed helper: locked at once, then back", helper_crash),
                          ("the end of a control is a real lock", ends_locked),
                          ("Windows' own lock and sign-in screen", lambda: (start(open="full"), windows_screen())),
-                         ("nothing is left running", lambda: (chat("stop"), time.sleep(1), ends_locked())),
-                         ("the cover is above the Start menu", above_the_start_menu)):
+                         ("nothing is left running", lambda: (chat("stop"), time.sleep(1), ends_locked()))):
             check(name, fn)
     except Fail as e:
         results.append(("starting", f"FAILED: {e}"))
     finally:
-        lock.kill()
+        for p in lock:
+            p.kill()
         subprocess.run("schtasks /end /tn HGTest")
         subprocess.run("schtasks /delete /f /tn HGTest")
         for name in ("agent.log", "remote.log"):
