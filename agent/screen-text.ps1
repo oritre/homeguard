@@ -3,18 +3,25 @@
 # PowerShell reads a script without a BOM in the ANSI code page.
 param([Parameter(Mandatory = $true)] [string]$Out)
 $ErrorActionPreference = "Stop"
-Add-Type -Namespace HG -Name U -MemberDefinition @'
-[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+# The first window is taken from compiled code: only then does Windows load the readers for old-style text fields and
+# buttons (from PowerShell itself they stay nameless panes).
+Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Automation;
+public static class HGScreen {
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    public static AutomationElement Front() {
+        SetProcessDPIAware();
+        IntPtr h = GetForegroundWindow();
+        AutomationElement root = AutomationElement.RootElement;
+        return h == IntPtr.Zero ? root : AutomationElement.FromHandle(h);
+    }
+}
 '@
-[HG.U]::SetProcessDPIAware() | Out-Null
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, UIAutomationClientsideProviders
-# From PowerShell these aren't found by themselves, and without them old-style text fields and buttons are bare panes
-$note = ''
-try {
-    $table = [UIAutomationClientsideProviders.UIAutomationClientSideProviders]::ClientSideProviderDescriptionTable
-    [System.Windows.Automation.ClientSettings]::RegisterClientSideProviders($table)
-} catch { $note = [string]$_ }  # newer programs are read without them
+$root = [HGScreen]::Front()
 $A = [System.Windows.Automation.AutomationElement]
 $V = [System.Windows.Automation.ValuePattern]
 
@@ -23,8 +30,6 @@ foreach ($p in $A::NameProperty, $A::ControlTypeProperty, $A::BoundingRectangleP
     $A::IsPasswordProperty, $A::IsEnabledProperty, $A::HasKeyboardFocusProperty, $V::ValueProperty) { $req.Add($p) }
 $req.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::None
 
-$hwnd = [HG.U]::GetForegroundWindow()
-$root = if ($hwnd -ne [IntPtr]::Zero) { $A::FromHandle($hwnd) } else { $A::RootElement }
 $visible = New-Object System.Windows.Automation.PropertyCondition($A::IsOffscreenProperty, $false)
 $control = New-Object System.Windows.Automation.PropertyCondition($A::IsControlElementProperty, $true)
 $cond = New-Object System.Windows.Automation.AndCondition($visible, $control)
@@ -60,6 +65,6 @@ $windows = @(Read-Items $A::RootElement $scope::Children 25)
 $res = [ordered]@{ items = $items; windows = $windows }
 $dbg = @($root.FindAll($scope::Subtree, [System.Windows.Automation.Condition]::TrueCondition) | Select-Object -First 12 | ForEach-Object {
     "$($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)' $($_.Current.ClassName) [$($_.Current.BoundingRectangle)] off=$($_.Current.IsOffscreen) ctl=$($_.Current.IsControlElement)" })
-$res.debug = $dbg + $note
+$res.debug = $dbg
 if ($items.Count -ge 200) { $res.more = $true }
 [IO.File]::WriteAllText($Out, ($res | ConvertTo-Json -Depth 4 -Compress), (New-Object Text.UTF8Encoding $false))
