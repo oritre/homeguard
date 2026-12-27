@@ -443,10 +443,15 @@ def main():
         until("Settings to open", lambda: do("open", target="Settings").get("ok"), 10)
         out = sh("dumpsys window displays")
         w, h = monitor("9-cover")["size"]
-        for y in range(h // 6, h * 3 // 4, 24):  # find the button: only it does anything
+        for y in range(h // 6, h * 3 // 4, h // 12):  # single touches do nothing
+            sh(f"input tap {w // 2} {y}")
+        time.sleep(3)
+        if chat("status")["status"] != "active":
+            raise Fail("single touches stopped it")
+        for y in range(h // 6, h * 3 // 4, 40):  # find the title: only it does anything
             if chat("status")["status"] != "active":
                 break
-            sh(f"input tap {w // 2} {y}")
+            sh(f"input tap {w // 2} {y}; " * 3)
         until("the end", lambda: chat("status")["status"] == "ended", 5)
         locked_now("9-locked")
         return chat("status")["ended_because"], len(out) > 0
@@ -515,6 +520,22 @@ def main():
             raise Fail(m)
         return f"connected after {took:.0f}s"
 
+    def deep_sleep():
+        """On battery, in Android's deepest sleep: the open line has to bring it back at once."""
+        sh("dumpsys battery unplug; input keyevent SLEEP")
+        time.sleep(3)
+        try:
+            print("  ", sh("dumpsys deviceidle force-idle").strip(), flush=True)
+            until("an open line", lambda: "tab" in hg.remote.lines, 70)
+            time.sleep(40)  # past the last regular look for a control
+            if "IDLE" not in sh("dumpsys deviceidle get deep") or "mWakefulness=Awake" in sh("dumpsys power"):
+                raise Fail("not asleep")
+            t = time.time()
+            covered(connect=20)
+            return f"working after {time.time() - t:.1f}s"
+        finally:
+            sh("dumpsys deviceidle unforce; dumpsys battery reset")
+
     def with_a_kid():
         sid, _ = hg.db.start_session("tab", "noam", "full", 30)
         until("the tablet to open", lambda: not lock_window()["lock"], 15)
@@ -566,16 +587,17 @@ def main():
         ("a picture from behind", picture_behind),
         ("the tablet's own buttons and edges", buttons_behind),
         ("the end of a control is a real lock", ends_locked),
-        ("the stop button on the tablet", stop_on_the_cover),
+        ("three touches on the title stop it", stop_on_the_cover),
         ("the permission is taken away in the middle", permission_taken),
         ("the app crashes in the middle", crash),
         ("the app is updated in the middle", update),
         ("the screen is off", screen_off),
+        ("deep sleep on battery", deep_sleep),
         ("during a kid's own time", with_a_kid),
         ("the regular lock without the permission", without_the_permission),
         ("the server is gone", server_gone),
     ]
-    # PART=1/2 and 2/2 share the work between two emulators.
+    # PART=1/3, 2/3 and 3/3 share the work between emulators.
     part, parts = map(int, os.environ.get("PART", "1/1").split("/"))
     for name, fn in checks[(part - 1) * len(checks) // parts:part * len(checks) // parts]:
         check(name, fn)

@@ -2413,6 +2413,19 @@ def make_handler(hg: HomeGuard):
                 self._send(200, hg.kids_for_lock_screen())
             elif u.path == "/api/request":
                 self._send(200, hg.request_status(int(qs.get("id", "0"))))
+            elif u.path == "/api/remote/line" and hg.remote and qs.get("pc"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+
+                def write(line: bytes) -> None:
+                    self.wfile.write(line)
+                    self.wfile.flush()
+                self.close_connection = True
+                try:
+                    hg.remote.wake_line(qs["pc"], write)
+                except OSError:
+                    pass  # the device is gone or has opened a newer line
             else:
                 self._send(404, {"error": "not found"})
 

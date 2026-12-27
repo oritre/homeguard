@@ -441,6 +441,24 @@ class SleepingTablet(Base):
         self.assertTrue(s["covered"])
         self.assertAlmostEqual(s["remaining"], 300, delta=10)
 
+    def test_the_line_wakes_it(self):
+        got = []
+        threading.Thread(target=self.hg.remote.wake_line, args=("pc1", got.append), daemon=True).start()
+        time.sleep(0.3)
+        self.assertEqual(got, [b"hello\n"])
+        t = time.time()
+        c = self.start(open="allowlist")
+        while b"wake\n" not in got and time.time() - t < 3:
+            time.sleep(0.02)
+        self.assertEqual(got, [b"hello\n", b"wake\n"])
+        self.assertLess(time.time() - t, 1)
+        newer = []
+        with self.hg.remote.cond:
+            self.hg.remote._woke(c)
+        threading.Thread(target=self.hg.remote.wake_line, args=("pc1", newer.append), daemon=True).start()
+        time.sleep(0.3)
+        self.assertEqual(newer, [b"hello\n"])  # awake: nothing to call for
+
     def test_never_woke_up(self):
         c = self.start(open="allowlist")
         c.started -= rc.WAKE_SECONDS + 1

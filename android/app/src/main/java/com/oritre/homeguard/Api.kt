@@ -67,6 +67,25 @@ class Api(private val prefs: Prefs) {
         return null
     }
 
+    /** A line the server keeps open: whatever arrives on it goes to [onLine]. Returns when it is cut. */
+    fun remoteLine(onLine: (String) -> Unit, opened: (HttpURLConnection) -> Unit) {
+        for (base in urls()) {
+            try {
+                val conn = URL("$base/api/remote/line?pc=${enc(prefs.deviceName)}").openConnection() as HttpURLConnection
+                conn.connectTimeout = 4000
+                conn.readTimeout = 10 * 60_000 // there is a sign of life every 4 minutes
+                conn.setRequestProperty("X-Agent-Token", prefs.token)
+                opened(conn)
+                if (conn.responseCode != 200) { conn.disconnect(); return }
+                conn.inputStream.bufferedReader().use { r ->
+                    while (true) onLine(r.readLine() ?: return)
+                }
+            } catch (e: Exception) {
+                // try the next address
+            }
+        }
+    }
+
     fun remotePair(): JSONObject? = post("/api/remote/pair")
 
     private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")

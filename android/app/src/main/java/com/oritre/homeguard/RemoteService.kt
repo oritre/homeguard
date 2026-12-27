@@ -136,20 +136,22 @@ class RemoteService : AccessibilityService() {
             gravity = Gravity.CENTER_HORIZONTAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             setPadding(64, minOf(size.x, size.y) / 4, 64, 64)
-            addView(line("🛡️ המכשיר נעול", 30f, "#F2F4F8"))
+            addView(line("🛡️ המכשיר נעול", 30f, "#F2F4F8").apply {
+                // The parents' way to stop it here, which the screen doesn't mention: three quick touches.
+                var taps = listOf<Long>()
+                setOnClickListener {
+                    val now = SystemClock.elapsedRealtime()
+                    taps = taps.filter { now - it < 2000 } + now
+                    if (taps.size >= 3) { taps = emptyList(); onStop() }
+                }
+            })
             addView(line("ההורים עובדים עכשיו על המכשיר מרחוק. המסך כאן לא פעיל.", 16f, "#AAB3C5"))
-            addView(Button(this@RemoteService).apply {
-                text = "עצירה"
-                setTextColor(Color.WHITE)
-                setBackgroundColor(Color.parseColor("#39445A"))
-                setOnClickListener { onStop() }
-            }, LinearLayout.LayoutParams(-2, -2).apply { topMargin = 32 })
         }
         val root = object : android.widget.FrameLayout(this) {
             override fun dispatchTouchEvent(e: MotionEvent): Boolean {
                 touchedAt = SystemClock.elapsedRealtime()
                 super.dispatchTouchEvent(e)
-                return true // whatever isn't the stop button ends here
+                return true // whatever isn't the title ends here
             }
         }
         root.setBackgroundColor(Color.parseColor("#1D2433"))

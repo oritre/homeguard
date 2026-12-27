@@ -67,6 +67,7 @@ class GuardService : Service() {
     private var lastLocked: Boolean? = null
     @Volatile private var remote: RemoteControl? = null
     private var awake: PowerManager.WakeLock? = null
+    private var line: WakeLine? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -92,6 +93,7 @@ class GuardService : Service() {
             apply()
         }
         startPolling()
+        line = WakeLine(this).also { it.start() }
         Updater.schedule(this)
     }
 
@@ -101,6 +103,7 @@ class GuardService : Service() {
         poller?.interrupt()
         try { unregisterReceiver(screenOn) } catch (_: Exception) {}
         awake?.let { if (it.isHeld) it.release() }
+        line?.close()
         main.post { overlay?.hide() }
         instance = null
         super.onDestroy()
@@ -113,6 +116,7 @@ class GuardService : Service() {
     private val screenOn = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             synchronized(wake) { wake.notifyAll() }
+            line?.check()
         }
     }
 
@@ -144,8 +148,10 @@ class GuardService : Service() {
         if (on && !w.isHeld) w.acquire() else if (!on && w.isHeld) w.release()
     }
 
-    /** On battery and asleep, Android lets us look for a remote control only about once in ten minutes. */
+    /** On battery and asleep the server knocks on [WakeLine]. In case that was cut: Android also lets us look
+     *  by ourselves about once in ten minutes. */
     fun wakeUpLater() {
+        line?.check()
         val at = SystemClock.elapsedRealtime() + 10 * 60_000L
         try {
             getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(

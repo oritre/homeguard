@@ -34,6 +34,7 @@ APPROVE_WITHIN = 10 * 60    # seconds a card waits for the parent's tap
 DEFAULT_MINUTES, MAX_MINUTES = 15, 60
 IDLE_SECONDS = 5 * 60       # no commands from the chat: stop
 WAKE_SECONDS = 15 * 60      # a sleeping Android device looks for a control only about once in ten minutes
+LINE_BEAT = 4 * 60          # a sign of life on the waking line; each one wakes the device for a moment
 SILENT_SECONDS = 60         # the PC's helper stopped asking for commands: stop (it may be restarting)
 POLL_WAIT = 12              # how long a helper's question waits for a command
 COMMAND_WAIT = 28           # how long the chat waits for the PC's answer
@@ -135,6 +136,7 @@ class RemoteControl:
         self.cond = threading.Condition(threading.RLock())
         self.controls: dict[str, Control] = {}   # pc -> its latest control session
         self.shots: dict[str, tuple[float, bytes]] = {}
+        self.lines: dict[str, object] = {}       # Android device -> its open waking line
         # A control that was running when the server stopped is over: lock what it had opened.
         self.db.x("UPDATE sessions SET active=0, ends=MIN(ends, ?) WHERE kid=? AND active=1",
                   (time.time(), REMOTE_KID))
@@ -258,7 +260,8 @@ class RemoteControl:
         elif c.status == ACTIVE:
             out |= {"seconds_left": max(0, int(c.ends - time.time())), "pc_connected": self._connected(c)}
             if c.asleep:
-                out["message"] = "הטאבלט עוד לא התחבר. אם המסך שלו כבוי זה יכול לקחת עד 10 דקות, או עד שמדליקים אותו"
+                out["message"] = ("הטאבלט מתעורר, בדרך כלל תוך כמה שניות" if c.pc in self.lines else
+                                  "אין כרגע קו פתוח לטאבלט, אז זה יכול לקחת עד 10 דקות, או עד שמדליקים אותו")
         else:
             out["ended_because"] = c.end_reason
         return out
@@ -303,6 +306,34 @@ class RemoteControl:
         if shot:
             res["image_url"] = self._keep_shot(shot)
         return res | {"seconds_left": max(0, int(c.ends - time.time()))}
+
+    # ------------------------------------------------------- the waking line
+    def wake_line(self, pc: str, write) -> None:
+        """An Android device keeps this answer open while it sleeps: a line that arrives wakes it at once, and it
+        then asks for its state as always. The line itself says nothing, so nobody gains anything from it.
+        Returns when the device opens a newer line; `write` fails when it is gone."""
+        with self.cond:
+            mine = self.lines[pc] = object()
+        beat, called = time.time(), 0.0
+        try:
+            write(b"hello\n")
+            while True:
+                with self.cond:
+                    if self.lines.get(pc) is not mine:
+                        return
+                    c = self._current(pc)
+                    call = bool(c and c.status == ACTIVE and c.asleep) and time.time() - called > 5
+                    if not call and time.time() - beat < LINE_BEAT:
+                        self.cond.wait(5)
+                        continue
+                write(b"wake\n" if call else b"beat\n")
+                beat = time.time()
+                if call:
+                    called = beat
+        finally:
+            with self.cond:
+                if self.lines.get(pc) is mine:
+                    del self.lines[pc]
 
     # ------------------------------------------------------------ screenshots
     def _keep_shot(self, data: str) -> str | None:

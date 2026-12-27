@@ -8,6 +8,7 @@ SYSTEM. The agent's firewall, DNS and account changes are left out: they would c
 import ctypes
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -327,7 +328,7 @@ def main():
         for name in ("desktop", "menu", "cover", "cover-menu"):
             src = os.path.join(WORK, f"probe-{name}.png")
             if os.path.exists(src):
-                os.replace(src, os.path.join(SHOTS, f"6-{name}.png"))
+                shutil.move(src, os.path.join(SHOTS, f"6-{name}.png"))
         assert got.get("up") and got["band"] == 2 and got["cover"] > 0.9 and got["cover-menu"] > 0.9, got
 
     def ends_locked():
