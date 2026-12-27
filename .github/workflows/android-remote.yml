@@ -31,7 +31,8 @@ jobs:
           python-version: "3.12"
       - name: Build
         working-directory: android
-        run: gradle --no-daemon assembleDebug
+        # A high version, or the app updates itself to the released one in the middle of the test.
+        run: GITHUB_RUN_NUMBER=900000 gradle --no-daemon assembleDebug
       - name: Let the emulator use the machine's virtualization
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules

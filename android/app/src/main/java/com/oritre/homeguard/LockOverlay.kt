@@ -59,8 +59,8 @@ class LockOverlay(private val svc: GuardService) {
     }
 
     fun show() {
-        // With the remote control's permission the lock is a window that no app can hide. Without it, Android 12+
-        // lets some screens (its own settings) hide every window drawn over them, ours too: see AppControl.leaveHider.
+        // With the remote control's permission the lock is a window that no app can hide. Without it,
+        // some screens (Android's own settings) hide every window drawn over them, ours too: see AppControl.leaveHider.
         val rs = RemoteService.instance
         if (rs == null && !svc.canDrawOverlay()) return
         if (svc.vpnRevoked && screen != Screen.PROTECTION_OFF) go(Screen.PROTECTION_OFF)

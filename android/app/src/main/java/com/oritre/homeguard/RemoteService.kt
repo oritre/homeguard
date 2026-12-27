@@ -71,7 +71,9 @@ class RemoteService : AccessibilityService() {
 
     override fun onServiceConnected() {
         instance = this
-        GuardService.instance?.pollOnceAsync()
+        val guard = GuardService.instance
+        if (guard != null) guard.pollOnceAsync()
+        else if (Prefs(this).configured) try { GuardService.start(this) } catch (e: Exception) { Log.w(TAG, "start", e) }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}

@@ -112,11 +112,11 @@ object AppControl {
     }
 
     /**
-     * Android 12+: an app that may hide windows drawn over it (the settings app does) would also hide a regular
-     * lock screen. While locked, go to HomeGuard's own home screen when such an app is in front.
+     * An app that may hide windows drawn over it (the settings app does) also hides a regular lock screen.
+     * While locked, go to HomeGuard's own home screen when such an app is in front.
      */
     fun leaveHider(ctx: Context, front: String?) {
-        if (android.os.Build.VERSION.SDK_INT < 31 || front == null || front == ctx.packageName) return
+        if (front == null || front == ctx.packageName) return
         val asks = try {
             ctx.packageManager.getPackageInfo(front, android.content.pm.PackageManager.GET_PERMISSIONS)
                 .requestedPermissions ?: emptyArray()

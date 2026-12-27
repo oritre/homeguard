@@ -227,8 +227,8 @@ def main():
             print("   FAILED", type(e).__name__, str(e)[:1500], flush=True)
             try:
                 print("   status:", chat("status"), "windows:", lock_window(), "pid:", sh(f"pidof {PKG}", check=False).strip())
-                print(sh("logcat -d -b main,system,crash,events -t 4000 | grep -iE 'homeguard|am_(kill|proc|crash|anr|wtf)"
-                         "|ANR in|FATAL' | grep -vE 'am_pss|NetworkStats' | tail -45", check=False)[:9000])
+                print(sh("logcat -d -b main,system,crash,events | grep -iE 'homeguard|am_(kill|proc|crash|anr)"
+                         "|ANR in|FATAL' | grep -vE 'am_pss|NetworkStats' | grep -vE 'notification_|sysui_|CoreBack|InputManager' | tail -45", check=False)[:9000])
                 monitor("failed-%d" % len(results))
             except Exception:  # noqa: BLE001
                 pass
@@ -285,6 +285,8 @@ def main():
         start()
         if not any("homework" in n for n in names()):
             raise Fail(names())
+        good(do("key", keys="back"))  # the keyboard goes
+        time.sleep(1)
         press("חזרה")
         if after > before - 0.1:
             raise Fail(f"no keyboard: {before} {after}")
@@ -327,11 +329,12 @@ def main():
         until("the page to change", lambda: names() != before, 10)
         page = names()
         good(do("key", keys="back"))
-        until("back", lambda: any("etwork" in n for n in names()) and names() != page, 10)
-        try:
-            good(do("scroll", amount=-3))
-        except Fail as e:
-            print("   scroll:", e)
+        until("back", lambda: names() != page, 10)
+        until("Settings to open", lambda: do("open", target="Settings").get("ok"), 10)
+        until("the settings' texts", lambda: any("etwork" in n for n in names()), 20)
+        page = names()
+        good(do("scroll", amount=-3))
+        until("the page to scroll", lambda: names() != page, 5)
         m = monitor("4-cover")
         if m["lock"] < 0.8 or m["edges"] < 0.95:
             raise Fail(f"the cover doesn't cover: {m}")
@@ -463,6 +466,24 @@ def main():
         locked_now("11-locked", 15)
         return f"locked again after {took:.1f}s"
 
+    def update():
+        """The app updates itself in the middle: the same control goes on, and never an open tablet for long."""
+        covered()
+        until("Settings to open", lambda: do("open", target="Settings").get("ok"), 10)
+        adb("install", "-r", "-g", sys.argv[1])
+        t = time.time()
+        until("some lock", lambda: any(lock_window().values()), 40)
+        took = time.time() - t
+        m = monitor("16-update")
+        if m["lock"] < 0.6:
+            raise Fail(m)
+        until("the control to go on", lambda: do("screen", image=False).get("ok"), 40)
+        if monitor("16-later")["lock"] < 0.8:
+            raise Fail("open after an update")
+        stop()
+        locked_now("16-locked", 15)
+        return f"locked again after {took:.1f}s"
+
     def screen_off():
         sh("input keyevent SLEEP")
         time.sleep(12)
@@ -532,6 +553,7 @@ def main():
         ("the stop button on the tablet", stop_on_the_cover),
         ("the permission is taken away in the middle", permission_taken),
         ("the app crashes in the middle", crash),
+        ("the app is updated in the middle", update),
         ("the screen is off", screen_off),
         ("during a kid's own time", with_a_kid),
         ("the regular lock without the permission", without_the_permission),
