@@ -99,10 +99,13 @@ class RemoteService : AccessibilityService() {
     }
 
     /** A keyboard connected to the device doesn't reach what is behind the cover either. */
-    override fun onKeyEvent(event: KeyEvent?): Boolean = coverShown
+    override fun onKeyEvent(event: KeyEvent?): Boolean = coverAttached
 
     // ------------------------------------------------------------- the cover
-    val coverShown get() = cover?.isAttachedToWindow == true
+    @Volatile private var coverDrawn = false
+    private val coverAttached get() = cover?.isAttachedToWindow == true
+    /** It really hides what is behind it: a window without its first picture doesn't yet. */
+    val coverShown get() = coverDrawn && coverAttached
 
     private fun fullScreen(): WindowManager.LayoutParams {
         val size = Point()
@@ -126,7 +129,7 @@ class RemoteService : AccessibilityService() {
 
     /** Main thread. True: the cover is on the screen (it may take one more round to get there). */
     fun showCover(onStop: () -> Unit): Boolean {
-        if (coverShown) return true
+        if (coverAttached) return true
         cover?.let { try { wm.removeViewImmediate(it) } catch (_: Exception) {} }
         cover = null
         val size = Point()
@@ -160,6 +163,13 @@ class RemoteService : AccessibilityService() {
             leftMargin = (size.x - minOf(size.x, size.y)) / 2
         })
         val lp = fullScreen()
+        coverDrawn = false
+        root.whenDrawn {
+            if (cover === root) {
+                coverDrawn = true
+                GuardService.instance?.applyNow()
+            }
+        }
         return try {
             wm.addView(root, lp)
             cover = root
@@ -191,7 +201,7 @@ class RemoteService : AccessibilityService() {
 
     /** While someone may be using the device themselves: they can see the control, and stop it. */
     fun showBanner(onStop: () -> Unit) = main.post {
-        if (banner != null || coverShown) return@post
+        if (banner != null || coverAttached) return@post
         val v = LinearLayout(this).apply {
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             gravity = Gravity.CENTER

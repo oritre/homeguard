@@ -29,6 +29,9 @@ class LockOverlay(private val svc: GuardService) {
     private var shown = false
     /** On the screen now (the system drops the window if the overlay permission is taken away). */
     val visible get() = shown && root.isAttachedToWindow
+    private var painted = false
+    /** Not only there, but with its first picture: it hides what is behind it. */
+    val drawn get() = visible && painted
 
     private enum class Screen { LOGIN, NOTE, MASTER, WAITING, NEW_PASSWORD, CHANGE_PASSWORD, PROTECTION_OFF }
     private var kids: List<Pair<String, String>> = emptyList()
@@ -78,19 +81,19 @@ class LockOverlay(private val svc: GuardService) {
         moving = true
         val to = rs.getSystemService(WindowManager::class.java)
         val blank = View(rs).apply { setBackgroundColor(bg) }
+        blank.whenDrawn {
+            if (shown && RemoteService.instance === rs) place(rs) { remove(to, blank) } else remove(to, blank)
+        }
         try {
             to.addView(blank, window(rs).apply { flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE })
         } catch (_: Exception) { // that service is going away; the next look decides again
             moving = false
-            return
         }
-        main.postDelayed({
-            if (shown && RemoteService.instance === rs) place(rs)
-            main.postDelayed({
-                try { to.removeViewImmediate(blank) } catch (_: Exception) {}
-                moving = false
-            }, 400)
-        }, 400)
+    }
+
+    private fun remove(from: WindowManager, blank: View) {
+        try { from.removeViewImmediate(blank) } catch (_: Exception) {}
+        moving = false
     }
 
     private fun window(rs: RemoteService?) = WindowManager.LayoutParams(
@@ -101,7 +104,7 @@ class LockOverlay(private val svc: GuardService) {
         WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
         PixelFormat.OPAQUE)
 
-    private fun place(rs: RemoteService?) {
+    private fun place(rs: RemoteService?, then: () -> Unit = {}) {
         if (shown) { try { wm.removeViewImmediate(root) } catch (_: Exception) {} }
         shown = false
         val changed = host !== rs
@@ -111,6 +114,11 @@ class LockOverlay(private val svc: GuardService) {
         val lp = window(rs)
         lp.title = TITLE
         lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        painted = false
+        root.whenDrawn {
+            painted = true
+            then()
+        }
         try {
             wm.addView(root, lp)
             shown = true

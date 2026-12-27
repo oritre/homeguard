@@ -303,20 +303,24 @@ class GuardService : Service() {
         main.post {
             overlay?.update(s, lastState?.optBoolean("extend_pending") ?: false, api.online)
             val rs = RemoteService.instance
-            // The regular lock screen goes only once the cover is up, and the cover only once the lock is back.
-            val behindCover = open && covered && rs?.showCover { stopRemote() } == true
-            if (behindCover) {
-                // Only after the cover is really drawn: otherwise what is behind both shows for a moment.
-                if (overlay?.visible == true) main.postDelayed({
-                    if (covered() && RemoteService.instance?.coverShown == true) overlay?.hide()
-                }, 400)
+            // The regular lock screen goes only once the cover is drawn, and the cover only once the lock is back.
+            val cover = open && covered && rs?.showCover { stopRemote() } == true
+            if (cover) {
+                if (rs?.coverShown == true) overlay?.hide() // until then all stays; the cover calls again when drawn
             } else if (locked && SystemClock.elapsedRealtime() > hiddenUntil) overlay?.show() else overlay?.hide()
             if (!(open && covered)) {
-                // A moment later, so the lock screen is already drawn when the cover goes.
-                if (rs?.coverShown == true) main.postDelayed({ if (!covered() || vpnRevoked) rs.hideCover() }, 400)
-            } else if (!behindCover && rs != null) main.postDelayed({ applyNow() }, 300)
+                if (rs != null) dropCover(rs)
+            } else if (!cover && rs != null) main.postDelayed({ applyNow() }, 300)
             updateNotification(s)
         }
+    }
+
+    /** Take the cover away, if there is one, but only when the lock screen is on the screen or isn't needed. */
+    private fun dropCover(rs: RemoteService, tries: Int = 0) {
+        if (covered() && !vpnRevoked) return
+        val locked = session() == null || vpnRevoked
+        if (!locked || overlay?.drawn == true || tries >= 15) rs.hideCover()
+        else main.postDelayed({ dropCover(rs, tries + 1) }, 200)
     }
 
     private fun ensureVpn(modeChanged: Boolean) {

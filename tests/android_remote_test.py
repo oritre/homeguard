@@ -473,17 +473,18 @@ def main():
         return f"{took:.1f}s", res["error"]
 
     def locks_again(name):
-        """After the app's process died: soon a lock screen again, and it stays."""
-        t = time.time()
-        until("a lock on the screen", lambda: monitor(name)["lock"] > 0.6, 20)  # a loaded emulator needs up to 12
-        took = time.time() - t
-        gaps, end = [], time.time() + 14
-        while time.time() < end:
-            if monitor(name + "-after")["lock"] < 0.6:
-                gaps.append(round(time.time() - t, 1))
-        if gaps:
-            raise Fail(f"locked after {took:.1f}s but open again at {gaps}")
-        return took
+        """After the app's process died the tablet may be open once, for a short while (a loaded emulator needs up to
+        12 seconds). From then on it is locked. The old cover may still be there in the first pictures."""
+        t, seen = time.time(), []
+        while time.time() - t < 34:
+            seen.append((round(time.time() - t, 1), monitor(name)["lock"] > 0.6))
+        opened = [at for at, locked in seen if not locked]
+        if not opened:
+            return 0
+        back = next((at for at, locked in seen if locked and at > opened[0]), None)
+        if back is None or back > 20 or opened[-1] > back:
+            raise Fail(f"open at {opened}")
+        return back
 
     def crash():
         covered()
@@ -492,7 +493,7 @@ def main():
         took = locks_again("11-crash")
         stop()
         locked_now("11-locked", 15)
-        return f"locked again after {took:.1f}s"
+        return f"locked again within {took:.1f}s"
 
     def update():
         """The app updates itself in the middle: the same control goes on, and never an open tablet for long."""
@@ -505,7 +506,7 @@ def main():
             raise Fail("open after an update")
         stop()
         locked_now("16-locked", 15)
-        return f"locked again after {took:.1f}s"
+        return f"locked again within {took:.1f}s"
 
     def screen_off():
         sh("input keyevent SLEEP")
