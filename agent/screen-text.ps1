@@ -23,7 +23,7 @@ $visible = New-Object System.Windows.Automation.PropertyCondition($A::IsOffscree
 $control = New-Object System.Windows.Automation.PropertyCondition($A::IsControlElementProperty, $true)
 $cond = New-Object System.Windows.Automation.AndCondition($visible, $control)
 
-function Read-Items($from, $scope, $max) {
+function Read-Items($from, $scope, $max, $cond, $within) {
     $scoped = $req.Activate()
     try { $found = $from.FindAll($scope, $cond) } finally { $scoped.Dispose() }
     $n = 0
@@ -31,6 +31,7 @@ function Read-Items($from, $scope, $max) {
         $c = $e.Cached
         $r = $c.BoundingRectangle
         if ($r.IsEmpty -or $r.Width -lt 2 -or $r.Height -lt 2) { continue }
+        if ($within -and -not $within.Contains($r.X + $r.Width / 2, $r.Y + $r.Height / 2)) { continue }
         $type = $c.ControlType.ProgrammaticName -replace '^ControlType\.', ''
         $value = $e.GetCachedPropertyValue($V::ValueProperty, $true)
         $value = if ($c.IsPassword -or $value -isnot [string]) { '' } else { $value }
@@ -49,8 +50,12 @@ function Read-Items($from, $scope, $max) {
 }
 
 $scope = [System.Windows.Automation.TreeScope]
-$items = @(Read-Items $root $scope::Descendants 200)
-$windows = @(Read-Items $A::RootElement $scope::Children 25)
+$items = @(Read-Items $root $scope::Descendants 200 $cond $null)
+if (-not $items) {
+    # Behind the HomeGuard lock screen Windows calls everything "offscreen": go by the places instead.
+    $items = @(Read-Items $root $scope::Descendants 200 $control $root.Current.BoundingRectangle)
+}
+$windows = @(Read-Items $A::RootElement $scope::Children 25 $control $null)
 $res = [ordered]@{ items = $items; windows = $windows }
 if ($items.Count -ge 200) { $res.more = $true }
 [IO.File]::WriteAllText($Out, ($res | ConvertTo-Json -Depth 4 -Compress), (New-Object Text.UTF8Encoding $false))

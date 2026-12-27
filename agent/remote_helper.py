@@ -219,6 +219,11 @@ def on_input_desktop() -> str:
 _thread = threading.local()
 
 
+def has_touch() -> bool:
+    """A touch screen or pen: its input doesn't pass through the mouse hook, so it can't be blocked."""
+    return bool(user32.GetSystemMetrics(94) & 0x0F)  # SM_DIGITIZER
+
+
 def screen_rect() -> tuple[int, int, int, int]:
     return tuple(user32.GetSystemMetrics(i) for i in (76, 77, 78, 79))  # all monitors: x, y, width, height
 
@@ -298,7 +303,7 @@ class InputGuard(threading.Thread):
         self.esc: list[float] = []
 
     def working(self) -> bool:
-        return self.block and time.time() - min(self.seen_mouse, self.seen_key) < 3
+        return self.block and time.time() - min(self.seen_mouse, self.seen_key) < 3 and not has_touch()
 
     def _mouse(self, code, wparam, lparam):
         if code == 0:
@@ -483,6 +488,9 @@ class Commands:
         elif locked:
             out["showing"] = "homeguard_lock"
             out["items"] = scale_texts(self.lock_texts(asked), user32.GetSystemMetrics(0))
+            if session:
+                out["note"] = ("במחשב עם מסך מגע אי אפשר לעבוד מאחורי מסך הנעילה" if has_touch() else
+                               "העבודה מאחורי מסך הנעילה עוד לא התחילה. לנסות שוב בעוד כמה שניות")
         else:
             out["showing"] = "desktop"
             if session.get("covered"):
