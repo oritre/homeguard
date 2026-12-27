@@ -66,19 +66,49 @@ class LockOverlay(private val svc: GuardService) {
         if (svc.vpnRevoked && screen != Screen.PROTECTION_OFF) go(Screen.PROTECTION_OFF)
         if (!svc.vpnRevoked && screen == Screen.PROTECTION_OFF) go(Screen.LOGIN)
         if (shown && root.isAttachedToWindow && host === rs) return
+        if (shown && root.isAttachedToWindow && rs != null) return moveTo(rs)
+        place(rs)
+    }
+
+    private var moving = false
+
+    /** To the other kind of window. A plain one keeps the screen covered while ours is off for a moment. */
+    private fun moveTo(rs: RemoteService) {
+        if (moving) return
+        moving = true
+        val to = rs.getSystemService(WindowManager::class.java)
+        val blank = View(rs).apply { setBackgroundColor(bg) }
+        try {
+            to.addView(blank, window(rs).apply { flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE })
+        } catch (_: Exception) { // that service is going away; the next look decides again
+            moving = false
+            return
+        }
+        main.postDelayed({
+            if (shown && RemoteService.instance === rs) place(rs)
+            main.postDelayed({
+                try { to.removeViewImmediate(blank) } catch (_: Exception) {}
+                moving = false
+            }, 400)
+        }, 400)
+    }
+
+    private fun window(rs: RemoteService?) = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.MATCH_PARENT,
+        WindowManager.LayoutParams.MATCH_PARENT,
+        if (rs != null) WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        else WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+        PixelFormat.OPAQUE)
+
+    private fun place(rs: RemoteService?) {
         if (shown) { try { wm.removeViewImmediate(root) } catch (_: Exception) {} }
         shown = false
         val changed = host !== rs
         host = rs
         if (changed) render()
         wm = (rs ?: svc).getSystemService(WindowManager::class.java)
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            if (rs != null) WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
-            else WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-            PixelFormat.OPAQUE)
+        val lp = window(rs)
         lp.title = TITLE
         lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
         try {

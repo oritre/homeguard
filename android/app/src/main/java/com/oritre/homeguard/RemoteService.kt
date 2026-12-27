@@ -141,7 +141,7 @@ class RemoteService : AccessibilityService() {
                 var taps = listOf<Long>()
                 setOnClickListener {
                     val now = SystemClock.elapsedRealtime()
-                    taps = taps.filter { now - it < 2000 } + now
+                    taps = taps.filter { now - it < 3000 } + now
                     if (taps.size >= 3) { taps = emptyList(); onStop() }
                 }
             })

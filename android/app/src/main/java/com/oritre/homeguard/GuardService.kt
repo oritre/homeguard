@@ -235,7 +235,7 @@ class GuardService : Service() {
     fun covered(): Boolean = session()?.optBoolean("covered") == true
 
     /** The regular lock screen is up (not the cover of a remote control). */
-    fun lockShown(): Boolean = overlay?.visible == true
+    fun lockShown(): Boolean = overlay?.visible == true && RemoteService.instance?.coverShown != true
 
     /** The remote control's cover is gone: decide again what is shown, without waiting for the server. */
     fun applyNow() = background { apply() }
@@ -305,7 +305,12 @@ class GuardService : Service() {
             val rs = RemoteService.instance
             // The regular lock screen goes only once the cover is up, and the cover only once the lock is back.
             val behindCover = open && covered && rs?.showCover { stopRemote() } == true
-            if (locked && !behindCover && SystemClock.elapsedRealtime() > hiddenUntil) overlay?.show() else overlay?.hide()
+            if (behindCover) {
+                // Only after the cover is really drawn: otherwise what is behind both shows for a moment.
+                if (overlay?.visible == true) main.postDelayed({
+                    if (covered() && RemoteService.instance?.coverShown == true) overlay?.hide()
+                }, 400)
+            } else if (locked && SystemClock.elapsedRealtime() > hiddenUntil) overlay?.show() else overlay?.hide()
             if (!(open && covered)) {
                 // A moment later, so the lock screen is already drawn when the cover goes.
                 if (rs?.coverShown == true) main.postDelayed({ if (!covered() || vpnRevoked) rs.hideCover() }, 400)

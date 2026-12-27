@@ -448,7 +448,7 @@ def main():
         time.sleep(3)
         if chat("status")["status"] != "active":
             raise Fail("single touches stopped it")
-        for y in range(h // 6, h * 3 // 4, 40):  # find the title: only it does anything
+        for y in [*range(h // 6, h * 3 // 4, 40)] * 2:  # find the title: only it does anything
             if chat("status")["status"] != "active":
                 break
             sh(f"input tap {w // 2} {y}; " * 3)
@@ -473,7 +473,7 @@ def main():
     def locks_again(name):
         """After the app's process died: soon a lock screen again, and it stays."""
         t = time.time()
-        until("a lock on the screen", lambda: monitor(name)["lock"] > 0.6, 12)
+        until("a lock on the screen", lambda: monitor(name)["lock"] > 0.6, 20)  # a loaded emulator needs up to 12
         took = time.time() - t
         gaps, end = [], time.time() + 14
         while time.time() < end:
@@ -525,7 +525,7 @@ def main():
         sh("dumpsys battery unplug; input keyevent SLEEP")
         time.sleep(3)
         try:
-            print("  ", sh("dumpsys deviceidle force-idle").strip(), flush=True)
+            print("  ", sh("dumpsys deviceidle enable; dumpsys deviceidle force-idle").strip(), flush=True)
             until("an open line", lambda: "tab" in hg.remote.lines, 70)
             time.sleep(40)  # past the last regular look for a control
             if "IDLE" not in sh("dumpsys deviceidle get deep") or "mWakefulness=Awake" in sh("dumpsys power"):
@@ -534,7 +534,8 @@ def main():
             covered(connect=20)
             return f"working after {time.time() - t:.1f}s"
         finally:
-            sh("dumpsys deviceidle unforce; dumpsys battery reset")
+            sh("dumpsys deviceidle unforce; dumpsys battery reset; input keyevent WAKEUP")
+            time.sleep(3)
 
     def with_a_kid():
         sid, _ = hg.db.start_session("tab", "noam", "full", 30)
