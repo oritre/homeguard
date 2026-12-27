@@ -57,8 +57,17 @@ def main():
     import homeguard_agent  # noqa: F401  (import errors show here, not in the SYSTEM task)
     import homeguard_server as hs
     import winctl
-    from test_homeguard import FakeTelegram
-    # The test plays the parent, whose decisions are clicks in Telegram
+
+    class FakeTelegram:  # the test plays the parent, who taps in Telegram
+        n = 100
+
+        def call(self, method, **params):
+            self.n += 1
+            return {"message_id": self.n}
+
+        call_raw = call
+
+    sys.stdout.reconfigure(encoding="utf-8")
     os.makedirs(WORK, exist_ok=True)
     os.makedirs(SHOTS, exist_ok=True)
     for name in os.listdir(WORK):
@@ -78,7 +87,7 @@ def main():
                    check=True)
     subprocess.run("schtasks /run /tn HGTest", check=True)
     lock = subprocess.Popen([sys.executable, os.path.join(ROOT, "agent", "lockscreen.pyw")])
-    results = []
+    results, last_line = [], [""]
 
     def chat(op, **body):
         return hg.remote.handle({"op": op, "pc": "pc1", **body})
@@ -87,7 +96,10 @@ def main():
         started = time.time()
         res = chat("do", action=action, **body)
         shown = {k: v for k, v in res.items() if k not in ("items", "windows")}
-        print(f"   {action} {body} -> {json.dumps(shown, ensure_ascii=True)} ({time.time() - started:.1f}s)")
+        line = f"   {action} {body} -> {json.dumps(shown, ensure_ascii=False)}"
+        if line != last_line[0]:  # not every try while waiting
+            print(line, f"({time.time() - started:.1f}s)", flush=True)
+        last_line[0] = line
         return res
 
     def good(res):
@@ -102,7 +114,7 @@ def main():
             if res:
                 return res
             time.sleep(0.4)
-        raise Fail(f"waited {seconds}s for: {what}")
+        raise Fail(f"waited {seconds}s for: {what}")  # the log above shows the last answers
 
     def shot(name, res):
         with urllib.request.urlopen(f"http://127.0.0.1:{PORT}" + res["image_url"], timeout=10) as r:
@@ -145,7 +157,7 @@ def main():
             results.append((name, "ok"))
         except Exception as e:  # noqa: BLE001
             results.append((name, f"FAILED: {type(e).__name__}: {str(e)[:600]}"))
-        print("  ", results[-1][1].encode("ascii", "backslashreplace").decode(), flush=True)
+        print("  ", results[-1][1], flush=True)
 
     def locked_screen():
         start()
@@ -208,7 +220,7 @@ def main():
         time.sleep(2)
         res = good(do("screen"))
         shot("5-windows-after-space", res)
-        print("  ", json.dumps(res["items"], ensure_ascii=True)[:1500])
+        print("  ", json.dumps(res["items"], ensure_ascii=False)[:1500])
 
     def ends_locked():
         chat("stop")
@@ -243,9 +255,9 @@ def main():
             print(f"---- {name}")
             if os.path.exists(path):
                 with open(path, encoding="utf-8", errors="replace") as f:
-                    print(f.read()[-5000:].encode("ascii", "backslashreplace").decode())
+                    print(f.read()[-5000:])
     print("\n".join(f"{r:>8}  {n}" if r == "ok" else f"{n}: {r}" for n, r in results)
-          .encode("ascii", "backslashreplace").decode())
+          )
     sys.exit(any(r != "ok" for _, r in results))
 
 
