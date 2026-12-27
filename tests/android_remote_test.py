@@ -326,17 +326,20 @@ def main():
     def without_the_permission():
         """Only the regular lock: also over the settings, which may hide windows drawn over them."""
         sh("settings put secure enabled_accessibility_services ''")
-        hg.db.start_session("tab", "noam", "full", 30)
-        until("the tablet to open", lambda: not lock_window()["lock"], 15)
-        sh("am start -a android.settings.SETTINGS")
-        time.sleep(3)
-        if monitor("15-open")["lock"] > 0.5:
-            raise Fail("still locked")
-        hg.lock("tab")
+        time.sleep(3)  # the lock changes to its other kind of window
+        until("the regular lock", lambda: lock_window()["lock"], 10)
         try:
+            hg.db.start_session("tab", "noam", "full", 30)
+            until("the tablet to open", lambda: not lock_window()["lock"], 15)
+            sh("am start -a android.settings.SETTINGS")
+            time.sleep(3)
+            if monitor("15-open")["lock"] > 0.5:
+                raise Fail("still locked")
+            hg.lock("tab")
             return until("the lock over the settings",
                          lambda: (lambda m: m["lock"] > 0.6 and m)(monitor("15-locked")), 25)
         finally:
+            hg.lock("tab")
             sh(f"settings put secure enabled_accessibility_services {SERVICE}")
             time.sleep(2)
 
