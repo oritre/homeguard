@@ -1,5 +1,6 @@
 package com.oritre.homeguard
 
+import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -15,6 +16,7 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.VpnService
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -63,6 +65,9 @@ class GuardService : Service() {
     @Volatile private var appsReportedAt = -1_000_000L
     private var reportedApps = ""
     private var lastLocked: Boolean? = null
+    @Volatile private var remote: RemoteControl? = null
+    private var awake: PowerManager.WakeLock? = null
+    private var line: WakeLine? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -84,10 +89,14 @@ class GuardService : Service() {
         // Lock right away (e.g. straight after a restart), before the server has even answered.
         FilterVpn.bypassApps = prefs.alwaysApps
         if (prefs.configured) {
-            AdminReceiver.harden(this) // also after an update, so new protections take effect without a cable
-            apply()
+            overlay?.show() // the picture comes only when this thread is free, so the slow rest is done elsewhere
+            background {
+                AdminReceiver.harden(this) // also after an update, so new protections take effect without a cable
+                apply()
+            }
         }
         startPolling()
+        line = WakeLine(this).also { it.start() }
         Updater.schedule(this)
     }
 
@@ -96,6 +105,8 @@ class GuardService : Service() {
     override fun onDestroy() {
         poller?.interrupt()
         try { unregisterReceiver(screenOn) } catch (_: Exception) {}
+        awake?.let { if (it.isHeld) it.release() }
+        line?.close()
         main.post { overlay?.hide() }
         instance = null
         super.onDestroy()
@@ -108,11 +119,13 @@ class GuardService : Service() {
     private val screenOn = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             synchronized(wake) { wake.notifyAll() }
+            line?.check()
         }
     }
 
     private fun startPolling() {
         registerReceiver(screenOn, IntentFilter(Intent.ACTION_SCREEN_ON))
+        wakeUpLater()
         val power = getSystemService(PowerManager::class.java)
         val t = Thread {
             while (!Thread.currentThread().isInterrupted) {
@@ -121,13 +134,50 @@ class GuardService : Service() {
                 } catch (e: Exception) {
                     Log.w(TAG, "poll failed", e)
                 }
-                val delay = if (power.isInteractive) 4_000L else 60_000L
+                val charging = getSystemService(BatteryManager::class.java).isCharging
+                stayAwake(charging)
+                val delay = if (power.isInteractive) 4_000L else if (charging) 15_000L else 60_000L
                 try { synchronized(wake) { wake.wait(delay) } } catch (_: InterruptedException) { break }
             }
         }
         poller = t
         t.start()
     }
+
+    /** On the charger the device keeps answering with the screen off, so the parents can reach it. */
+    private fun stayAwake(on: Boolean) {
+        val w = awake ?: getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "homeguard:poll").also { it.setReferenceCounted(false); awake = it }
+        if (on && !w.isHeld) w.acquire() else if (!on && w.isHeld) w.release()
+    }
+
+    /** On battery and asleep the server knocks on [WakeLine]. In case that was cut: Android also lets us look
+     *  by ourselves about once in ten minutes. */
+    fun wakeUpLater() {
+        line?.check()
+        val at = SystemClock.elapsedRealtime() + 10 * 60_000L
+        try {
+            getSystemService(AlarmManager::class.java).setAndAllowWhileIdle(
+                AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending(ActionReceiver.LOOK, 5))
+        } catch (e: Exception) {
+            Log.w(TAG, "alarm", e)
+        }
+    }
+
+    /** Start the device's side of a remote control the server says is on. The server alone decides that. */
+    @Synchronized
+    private fun followRemote(st: JSONObject) {
+        val id = st.optString("remote")
+        val now = remote
+        if (now != null && !now.over && now.id != id) now.leave()
+        if (id.isEmpty() || prefs.remoteKey.isEmpty()) return
+        if (now != null && (!now.over || (now.id == id && now.stopped))) return
+        remote = RemoteControl(this, id).also { it.start() }
+    }
+
+    fun stopRemote() { remote?.stop() }
+
+    val remoteRunning get() = remote?.over == false
 
     fun pollOnce() {
         if (!prefs.configured) {
@@ -151,11 +201,14 @@ class GuardService : Service() {
             lastState = st
             lastStateAt = SystemClock.elapsedRealtime()
             Updater.onServerSeq(this, st.optInt("update_seq", 0))
+            RemoteControl.pairIfNeeded(this, st)
+            followRemote(st)
         }
         apply()
         reportApps()
-        val lockShown = (overlay?.visible == true && canDrawOverlay()) || SystemClock.elapsedRealtime() <= hiddenUntil
-        LockWatch.check(this, session() == null || vpnRevoked, lockShown)
+        val lockShown = (overlay?.visible == true && (canDrawOverlay() || RemoteService.instance != null)) || SystemClock.elapsedRealtime() <= hiddenUntil ||
+            RemoteService.instance?.coverShown == true
+        LockWatch.check(this, session() == null || vpnRevoked || covered(), lockShown)
     }
 
     /** Tell the server which apps are installed, so parents can block them from the bot. */
@@ -176,14 +229,26 @@ class GuardService : Service() {
         val elapsed = (SystemClock.elapsedRealtime() - lastStateAt) / 1000
         val remaining = s.optLong("remaining") - elapsed
         if (remaining <= 0) return null
+        // Opened only for a remote control: without the server there is none, so lock soon.
+        if (s.optBoolean("covered") && elapsed > 40) return null
         return JSONObject(s.toString()).put("remaining", remaining)
     }
+
+    /** Open only for an approved remote control: whoever holds the device must keep seeing a lock screen. */
+    fun covered(): Boolean = session()?.optBoolean("covered") == true
+
+    /** The regular lock screen is up (not the cover of a remote control). */
+    fun lockShown(): Boolean = overlay?.visible == true && RemoteService.instance?.coverShown != true
+
+    /** The remote control's cover is gone: decide again what is shown, without waiting for the server. */
+    fun applyNow() = background { apply() }
 
     private fun list(name: String): List<String> {
         val arr = lastState?.optJSONArray(name) ?: return emptyList()
         return (0 until arr.length()).map { arr.optString(it) }
     }
 
+    @Synchronized
     private fun apply() {
         val s = session()
         val mode = s?.optString("mode", "offline") ?: "offline"
@@ -215,9 +280,10 @@ class GuardService : Service() {
             lastSessionId = sid
         }
         val now = System.currentTimeMillis()
-        if (s != null) prefs.sessionEnds = now + s.optLong("remaining") * 1000
+        val covered = s?.optBoolean("covered") == true
+        if (s != null && !covered) prefs.sessionEnds = now + s.optLong("remaining") * 1000
         else if (prefs.sessionEnds > now) prefs.sessionEnds = now // locked early by a parent
-        if (s != null) {
+        if (s != null && !covered) {
             val rem = s.optLong("remaining").toInt()
             val unlimited = s.optBoolean("unlimited")
             if (!unlimited) for (w in listOf(300, 60)) {
@@ -227,17 +293,37 @@ class GuardService : Service() {
                 }
             }
         }
-        val locked = s == null || vpnRevoked
+        val open = s != null && !vpnRevoked
+        val locked = !open || covered // for whoever holds the device
         if (locked != lastLocked) {
             lastLocked = locked
             AppControl.setLockedChrome(this, locked)
             if (locked) pauseMedia() else releaseAudio()
         }
+        if (locked && RemoteService.instance == null && SystemClock.elapsedRealtime() > hiddenUntil) {
+            AppControl.leaveHider(this, LockWatch.front(this))
+        }
         main.post {
             overlay?.update(s, lastState?.optBoolean("extend_pending") ?: false, api.online)
-            if (locked && SystemClock.elapsedRealtime() > hiddenUntil) overlay?.show() else overlay?.hide()
+            val rs = RemoteService.instance
+            // The regular lock screen goes only once the cover is drawn, and the cover only once the lock is back.
+            val cover = open && covered && rs?.showCover { stopRemote() } == true
+            if (cover) {
+                if (rs?.coverShown == true) overlay?.hide() // until then all stays; the cover calls again when drawn
+            } else if (locked && SystemClock.elapsedRealtime() > hiddenUntil) overlay?.show() else overlay?.hide()
+            if (!(open && covered)) {
+                if (rs != null) dropCover(rs)
+            } else if (!cover && rs != null) main.postDelayed({ applyNow() }, 300)
             updateNotification(s)
         }
+    }
+
+    /** Take the cover away, if there is one, but only when the lock screen is on the screen or isn't needed. */
+    private fun dropCover(rs: RemoteService, tries: Int = 0) {
+        if (covered() && !vpnRevoked) return
+        val locked = session() == null || vpnRevoked
+        if (!locked || overlay?.drawn == true || tries >= 15) rs.hideCover()
+        else main.postDelayed({ dropCover(rs, tries + 1) }, 200)
     }
 
     private fun ensureVpn(modeChanged: Boolean) {

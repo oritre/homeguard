@@ -8,6 +8,7 @@ SYSTEM. The agent's firewall, DNS and account changes are left out: they would c
 import ctypes
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -44,7 +45,58 @@ def agent_main():
         if st is not None:
             with agent.lock:
                 agent.server_state, agent.state_time = st, time.time()
+        if os.path.exists(os.path.join(WORK, "probe.run")):
+            os.remove(os.path.join(WORK, "probe.run"))
+            ha.winctl.launch_as_system(sid, f'"{sys.executable}" "{os.path.abspath(__file__)}" probe', WORK)
         time.sleep(2)
+
+
+def probe_main():
+    """Runs like the helper: is the cover really above the Start menu? The real cover can't be seen in
+    pictures, so this one is allowed to be."""
+    import remote_helper as rh
+    out = {}
+    try:
+        rh.use_pixels()
+        rh.on_input_desktop()
+        cover = rh.Cover()
+
+        def look(name):
+            x, y, w, h, bits = rh.capture()
+            with open(os.path.join(WORK, f"probe-{name}.png"), "wb") as f:
+                f.write(rh.png(w, h, bits))
+            dots = [bits[i:i + 3] for i in range(0, len(bits) - 4, 4 * 997)]
+            out[name] = round(sum(d == bytes(reversed(BG)) for d in dots) / len(dots), 3)
+
+        look("desktop")
+        rh.press([0x5B])
+        time.sleep(3)
+        look("menu")
+        rh.press([0x1B])
+        time.sleep(1)
+        cover.show = True
+        cover.start()
+        time.sleep(2)
+        out["up"] = cover.up()
+        band = ctypes.c_uint()
+        rh.user32.GetWindowBand(ctypes.c_void_p(cover.hwnd), ctypes.byref(band))
+        out["band"] = band.value
+        rh.user32.SetWindowDisplayAffinity(cover.hwnd, 0)
+        time.sleep(1)
+        look("cover")
+        rh.press([0x5B])
+        time.sleep(3)
+        out["front"] = rh.user32.GetForegroundWindow()
+        rh.user32.GetWindowBand(ctypes.c_void_p(out["front"]), ctypes.byref(band))
+        out["front_band"] = band.value
+        look("cover-menu")
+        rh.press([0x1B])
+    except Exception as e:  # noqa: BLE001
+        out["error"] = f"{type(e).__name__}: {e}"
+    with open(os.path.join(WORK, "probe.tmp"), "w", encoding="utf-8") as f:
+        json.dump(out, f)
+    os.replace(os.path.join(WORK, "probe.tmp"), os.path.join(WORK, "probe.json"))
+    os._exit(0)
 
 
 class Fail(Exception):
@@ -86,7 +138,7 @@ def main():
     subprocess.run(f'schtasks /create /f /tn HGTest /sc once /st 00:00 /ru SYSTEM /rl HIGHEST /tr "{task}"',
                    check=True)
     subprocess.run("schtasks /run /tn HGTest", check=True)
-    lock = subprocess.Popen([sys.executable, os.path.join(ROOT, "agent", "lockscreen.pyw")])
+    lock = []
     results, last_line = [], [""]
 
     def chat(op, **body):
@@ -150,6 +202,14 @@ def main():
         return {"visible": bool(u.IsWindowVisible(ctypes.c_void_p(hwnd))), "through": bool(style & 0x20),
                 "topmost": bool(style & 8), "hidden_from_capture": affinity.value == 0x11}
 
+    def cover_window():
+        """(shown, how high Windows keeps it: 2 is above the Start menu)"""
+        u = ctypes.windll.user32
+        u.FindWindowW.restype = ctypes.c_void_p
+        hwnd, band = u.FindWindowW(None, "HomeGuard cover"), ctypes.c_uint()
+        u.GetWindowBand(ctypes.c_void_p(hwnd), ctypes.byref(band))
+        return bool(hwnd and u.IsWindowVisible(ctypes.c_void_p(hwnd))), band.value
+
     def check(name, fn):
         print("==", name, flush=True)
         try:
@@ -187,6 +247,11 @@ def main():
         finally:
             print("  ", lock_window(), f"after {time.time() - t:.1f}s", do("screen", image=False).get("items"))
         assert lock_window() == {"visible": True, "through": True, "topmost": True, "hidden_from_capture": True}
+        good(do("key", keys="win"))
+        time.sleep(2)
+        shot("2-start-menu", good(do("screen")))
+        assert cover_window() == (True, 2), cover_window()
+        good(do("key", keys="esc"))
         good(do("open", target="notepad"))
         until("notepad", lambda: "otepad" in do("screen", image=False).get("window", ""), 40)
         def text_field():
@@ -250,6 +315,20 @@ def main():
         shot("5-windows-after-space", res)
         print("  ", json.dumps(res["items"], ensure_ascii=False)[:1500])
 
+    def above_the_start_menu():
+        """The first check, while there is no lock screen yet."""
+        open(os.path.join(WORK, "probe.run"), "w").close()
+        path = os.path.join(WORK, "probe.json")
+        until("the probe", lambda: os.path.exists(path), 60)
+        with open(path, encoding="utf-8") as f:
+            got = json.load(f)
+        print("  ", got)
+        for name in ("desktop", "menu", "cover", "cover-menu"):
+            src = os.path.join(WORK, f"probe-{name}.png")
+            if os.path.exists(src):
+                shutil.move(src, os.path.join(SHOTS, f"6-{name}.png"))
+        assert got.get("up") and got["band"] == 2 and got["cover"] > 0.9 and got["cover-menu"] > 0.9, got
+
     def ends_locked():
         chat("stop")
         until("a real lock", lambda: lock_window() == {"visible": True, "through": False, "topmost": True,
@@ -263,6 +342,9 @@ def main():
 
     try:
         until("the PC's key", lambda: hg.remote.paired("pc1"), 40)
+        check("the cover is above the Start menu", above_the_start_menu)
+        lock.append(subprocess.Popen([sys.executable, os.path.join(ROOT, "agent", "lockscreen.pyw")]))
+        time.sleep(3)
         for name, fn in (("the lock screen is seen, with its texts", locked_screen),
                          ("a locked PC opens no programs", locked_refuses_programs),
                          ("pressing a kid's name only asks the parents", press_name_asks_only),
@@ -276,7 +358,8 @@ def main():
     except Fail as e:
         results.append(("starting", f"FAILED: {e}"))
     finally:
-        lock.kill()
+        for p in lock:
+            p.kill()
         subprocess.run("schtasks /end /tn HGTest")
         subprocess.run("schtasks /delete /f /tn HGTest")
         for name in ("agent.log", "remote.log"):
@@ -291,4 +374,4 @@ def main():
 
 
 if __name__ == "__main__":
-    agent_main() if sys.argv[1:] == ["agent"] else main()
+    {"agent": agent_main, "probe": probe_main}.get(sys.argv[1] if sys.argv[1:] else "", main)()

@@ -18,13 +18,20 @@ import org.json.JSONObject
 
 /** Full-screen lock drawn above every app until a parent approves in Telegram. */
 class LockOverlay(private val svc: GuardService) {
-    private val wm = svc.getSystemService(WindowManager::class.java)
+    /** The accessibility service that holds the window, or null for a regular "draw over apps" window. */
+    private var host: RemoteService? = null
+    private var wm = svc.getSystemService(WindowManager::class.java)
+    companion object { const val TITLE = "HomeGuard lock" }
+
     private val main = Handler(Looper.getMainLooper())
     private val root = ScrollView(svc)
     private val box = LinearLayout(svc)
     private var shown = false
     /** On the screen now (the system drops the window if the overlay permission is taken away). */
     val visible get() = shown && root.isAttachedToWindow
+    private var painted = false
+    /** Not only there, but with its first picture: it hides what is behind it. */
+    val drawn get() = visible && painted
 
     private enum class Screen { LOGIN, NOTE, MASTER, WAITING, NEW_PASSWORD, CHANGE_PASSWORD, PROTECTION_OFF }
     private var kids: List<Pair<String, String>> = emptyList()
@@ -55,19 +62,63 @@ class LockOverlay(private val svc: GuardService) {
     }
 
     fun show() {
-        if (!svc.canDrawOverlay()) return
+        // With the remote control's permission the lock is a window that no app can hide. Without it,
+        // some screens (Android's own settings) hide every window drawn over them, ours too: see AppControl.leaveHider.
+        val rs = RemoteService.instance
+        if (rs == null && !svc.canDrawOverlay()) return
         if (svc.vpnRevoked && screen != Screen.PROTECTION_OFF) go(Screen.PROTECTION_OFF)
         if (!svc.vpnRevoked && screen == Screen.PROTECTION_OFF) go(Screen.LOGIN)
-        if (shown && root.isAttachedToWindow) return
-        if (shown) { try { wm.removeView(root) } catch (_: Exception) {} }
+        if (shown && root.isAttachedToWindow && host === rs) return
+        if (shown && root.isAttachedToWindow && rs != null) return moveTo(rs)
+        place(rs)
+    }
+
+    private var moving = false
+
+    /** To the other kind of window. A plain one keeps the screen covered while ours is off for a moment. */
+    private fun moveTo(rs: RemoteService) {
+        if (moving) return
+        moving = true
+        val to = rs.getSystemService(WindowManager::class.java)
+        val blank = View(rs).apply { setBackgroundColor(bg) }
+        blank.whenDrawn {
+            if (shown && RemoteService.instance === rs) place(rs) { remove(to, blank) } else remove(to, blank)
+        }
+        try {
+            to.addView(blank, window(rs).apply { flags = flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE })
+        } catch (_: Exception) { // that service is going away; the next look decides again
+            moving = false
+        }
+    }
+
+    private fun remove(from: WindowManager, blank: View) {
+        try { from.removeViewImmediate(blank) } catch (_: Exception) {}
+        moving = false
+    }
+
+    private fun window(rs: RemoteService?) = WindowManager.LayoutParams(
+        WindowManager.LayoutParams.MATCH_PARENT,
+        WindowManager.LayoutParams.MATCH_PARENT,
+        if (rs != null) WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+        else WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+        PixelFormat.OPAQUE)
+
+    private fun place(rs: RemoteService?, then: () -> Unit = {}) {
+        if (shown) { try { wm.removeViewImmediate(root) } catch (_: Exception) {} }
         shown = false
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-            PixelFormat.OPAQUE)
+        val changed = host !== rs
+        host = rs
+        if (changed) render()
+        wm = (rs ?: svc).getSystemService(WindowManager::class.java)
+        val lp = window(rs)
+        lp.title = TITLE
         lp.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        painted = false
+        root.whenDrawn {
+            painted = true
+            then()
+        }
         try {
             wm.addView(root, lp)
             shown = true
@@ -124,6 +175,9 @@ class LockOverlay(private val svc: GuardService) {
         textSize = 18f
         gravity = Gravity.CENTER
         setSingleLine()
+        setOnFocusChangeListener { v, on ->
+            if (on && host != null) root.postDelayed({ root.smoothScrollTo(0, maxOf(0, v.top - 48)) }, 200)
+        }
         inputType = if (password) InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         else InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
     }
@@ -154,6 +208,10 @@ class LockOverlay(private val svc: GuardService) {
             Screen.PROTECTION_OFF -> renderProtectionOff()
         }
         if (message.isNotEmpty()) add(text(message, 15f, danger), 24)
+        // The system doesn't shrink the accessibility service's window for the keyboard: leave room to scroll.
+        val typing = host != null && (0 until box.childCount).any { box.getChildAt(it) is EditText }
+        box.gravity = if (typing) Gravity.CENTER_HORIZONTAL else Gravity.CENTER
+        box.setPadding(64, 96, 64, if (typing) svc.resources.displayMetrics.heightPixels * 2 / 3 else 96)
     }
 
     private fun renderPickName() {

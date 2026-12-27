@@ -1,4 +1,4 @@
-"""Remote control of a kids' Windows PC, for the parents (used by Claude through Home Assistant).
+"""Remote control of a kids' Windows PC or Android tablet, for the parents (used by Claude through Home Assistant).
 
 How a control session goes, and what keeps it closed to everybody else:
 - Someone holding an admin token asks to start (POST /admin/api/remote). Nothing happens on the PC yet.
@@ -33,6 +33,8 @@ REMOTE_KID = "שליטה מרחוק"  # the name on a HomeGuard session opened f
 APPROVE_WITHIN = 10 * 60    # seconds a card waits for the parent's tap
 DEFAULT_MINUTES, MAX_MINUTES = 15, 60
 IDLE_SECONDS = 5 * 60       # no commands from the chat: stop
+WAKE_SECONDS = 15 * 60      # a sleeping Android device looks for a control only about once in ten minutes
+LINE_BEAT = 4 * 60          # a sign of life on the waking line; each one wakes the device for a moment
 SILENT_SECONDS = 60         # the PC's helper stopped asking for commands: stop (it may be restarting)
 POLL_WAIT = 12              # how long a helper's question waits for a command
 COMMAND_WAIT = 28           # how long the chat waits for the PC's answer
@@ -112,8 +114,9 @@ class Control:
         self.id = secrets.token_urlsafe(9)
         self.pc, self.minutes, self.open_mode, self.why = pc, minutes, open_mode, why
         self.status = WAITING
+        self.asleep = False         # a sleeping tablet: the time starts when it wakes up and connects
         self.created = time.time()
-        self.ends = 0.0
+        self.started = self.ends = 0.0
         self.last_command = 0.0
         self.last_poll = 0.0
         self.poll_n = 0
@@ -133,6 +136,7 @@ class RemoteControl:
         self.cond = threading.Condition(threading.RLock())
         self.controls: dict[str, Control] = {}   # pc -> its latest control session
         self.shots: dict[str, tuple[float, bytes]] = {}
+        self.lines: dict[str, object] = {}       # Android device -> its open waking line
         # A control that was running when the server stopped is over: lock what it had opened.
         self.db.x("UPDATE sessions SET active=0, ends=MIN(ends, ?) WHERE kid=? AND active=1",
                   (time.time(), REMOTE_KID))
@@ -151,7 +155,8 @@ class RemoteControl:
                 return {"ok": False, "error": "already paired"}
             key = secrets.token_urlsafe(32)
             self.db.set_setting(f"remote_key:{pc}", key)
-        self.hg.notify(f"🕹 המחשב '{pc}' מוכן לשליטה מרחוק. כל שליטה מתחילה רק אחרי אישור שלך כאן.",
+        self.hg.notify(f"🕹 '{pc}' מוכן לשליטה מרחוק. " + ("שליטה שמבקשים דרך Claude מתחילה מיד, כמו שהגדרת."
+                       if self.auto() else "כל שליטה מתחילה רק אחרי אישור שלך כאן."),
                        chats=[self.hg.owner()])
         return {"ok": True, "key": key}
 
@@ -197,23 +202,27 @@ class RemoteControl:
         if not rows:
             raise ValueError("אין מחשב בשם הזה")
         if not self._key(pc):
-            raise ValueError("המחשב הזה עוד לא תומך בשליטה מרחוק (צריך סוכן מעודכן; במכשירי אנדרואיד זה לא קיים)")
-        if time.time() - (rows[0]["last_seen"] or 0) > 90:
-            raise ValueError("המחשב כבוי או לא מחובר לרשת")
+            raise ValueError("המכשיר הזה עוד לא מוכן לשליטה מרחוק (במחשב: צריך סוכן מעודכן. בטאבלט: גרסה "
+                             "מעודכנת, והפעלת 'HomeGuard: שליטה מרחוק' בהגדרות הנגישות)")
+        away = time.time() - (rows[0]["last_seen"] or 0)
+        android = rows[0]["win_user"] == "android"
+        if away > (WAKE_SECONDS if android else 90):
+            raise ValueError("המכשיר כבוי או לא מחובר לרשת")
         with self.cond:
             old = self._current(pc)
             if old:
-                return self._describe(old) | {"note": "כבר יש בקשה או שליטה פעילה במחשב הזה"}
+                return self._describe(old) | {"note": "כבר יש בקשה או שליטה פעילה במכשיר הזה"}
             c = Control(pc, minutes, open_mode, why)
+            c.asleep = android
             self.controls[pc] = c
             if by_token and self.auto():
                 self._activate(c, "אישור קבוע")
                 return self._describe(c)
-        text = (f"🕹 Claude מבקש לשלוט במחשב '{pc}' ל-{minutes} דקות" + (f"\n💬 {why}" if why else "") + "\n"
+        text = (f"🕹 Claude מבקש לשלוט ב-'{pc}' ל-{minutes} דקות" + (f"\n💬 {why}" if why else "") + "\n"
                 + self._now_on(pc) + "\n"
-                + (f"🛡️ אם המחשב נעול: עבודה מאחורי מסך הנעילה ({self.hg.mode_name(open_mode)}). מי שליד המחשב "
-                   "רואה רק את מסך הנעילה, והעכבר והמקלדת שלו לא פעילים."
-                   if open_mode else "🔒 האישור לא פותח מחשב נעול."))
+                + (f"🛡️ אם המכשיר נעול: עבודה מאחורי מסך הנעילה ({self.hg.mode_name(open_mode)}). מי שליד המכשיר "
+                   "רואה רק את מסך הנעילה, ומה שהוא עושה שם לא עובר."
+                   if open_mode else "🔒 האישור לא פותח מכשיר נעול."))
         msgs = self.hg.notify(text, [[{"text": f"✅ לאשר ל-{minutes} דק'", "callback_data": f"rc:ok:{c.id}"},
                                       {"text": "❌ לא", "callback_data": f"rc:no:{c.id}"}]], chats=[self.hg.owner()])
         with self.cond:
@@ -223,8 +232,8 @@ class RemoteControl:
     def _now_on(self, pc: str) -> str:
         s = self.db.active_session(pc)
         if s and s["ends"] > time.time():
-            return f"עכשיו במחשב: {self.db.kid_display(s['kid'])}"
-        return "עכשיו: המחשב נעול"
+            return f"עכשיו: {self.db.kid_display(s['kid'])}"
+        return "עכשיו: נעול"
 
     def status(self, pc: str, wait: int = 0) -> dict:
         """The control on a PC. wait: up to this many seconds for a waiting request to be answered."""
@@ -250,6 +259,9 @@ class RemoteControl:
             out["message"] = "ממתין לאישור של אורי בטלגרם"
         elif c.status == ACTIVE:
             out |= {"seconds_left": max(0, int(c.ends - time.time())), "pc_connected": self._connected(c)}
+            if c.asleep:
+                out["message"] = ("הטאבלט מתעורר, בדרך כלל תוך כמה שניות" if c.pc in self.lines else
+                                  "אין כרגע קו פתוח לטאבלט, אז זה יכול לקחת עד 10 דקות, או עד שמדליקים אותו")
         else:
             out["ended_because"] = c.end_reason
         return out
@@ -266,7 +278,7 @@ class RemoteControl:
             if not c:
                 last = self.controls.get(pc)
                 raise ValueError("ממתין לאישור של אורי בטלגרם" if last and last.status == WAITING else
-                                 "אין שליטה פעילה במחשב הזה. קודם start, ואורי מאשר בטלגרם")
+                                 "אין שליטה פעילה במכשיר הזה. קודם start, ואורי מאשר בטלגרם")
             cmd["id"] = secrets.token_hex(8)
             c.last_command = time.time()
             c.log.append((time.time(), line))
@@ -282,7 +294,7 @@ class RemoteControl:
                     if left <= 0:
                         # Nobody took it: take it back, so it can't run later as a surprise click.
                         taken = cmd not in c.queue
-                        return {"ok": False, "error": "המחשב לא ענה בזמן. "
+                        return {"ok": False, "error": "המכשיר לא ענה בזמן. "
                                 + ("ייתכן שהפעולה בוצעה: בדוק עם screen" if taken else "הפעולה לא בוצעה")}
                     self.cond.wait(min(1.0, left))
                 res = c.results.pop(cmd["id"])
@@ -294,6 +306,34 @@ class RemoteControl:
         if shot:
             res["image_url"] = self._keep_shot(shot)
         return res | {"seconds_left": max(0, int(c.ends - time.time()))}
+
+    # ------------------------------------------------------- the waking line
+    def wake_line(self, pc: str, write) -> None:
+        """An Android device keeps this answer open while it sleeps: a line that arrives wakes it at once, and it
+        then asks for its state as always. The line itself says nothing, so nobody gains anything from it.
+        Returns when the device opens a newer line; `write` fails when it is gone."""
+        with self.cond:
+            mine = self.lines[pc] = object()
+        beat, called = time.time(), 0.0
+        try:
+            write(b"hello\n")
+            while True:
+                with self.cond:
+                    if self.lines.get(pc) is not mine:
+                        return
+                    c = self._current(pc)
+                    call = bool(c and c.status == ACTIVE and c.asleep) and time.time() - called > 5
+                    if not call and time.time() - beat < LINE_BEAT:
+                        self.cond.wait(5)
+                        continue
+                write(b"wake\n" if call else b"beat\n")
+                beat = time.time()
+                if call:
+                    called = beat
+        finally:
+            with self.cond:
+                if self.lines.get(pc) is mine:
+                    del self.lines[pc]
 
     # ------------------------------------------------------------ screenshots
     def _keep_shot(self, data: str) -> str | None:
@@ -340,23 +380,25 @@ class RemoteControl:
     def _activate(self, c: Control, who: str) -> None:
         with self.cond:
             now = time.time()
-            c.ends = now + c.minutes * 60
+            # A sleeping tablet gets the time to wake up on top; _woke sets the real end.
+            c.ends = now + c.minutes * 60 + (WAKE_SECONDS if c.asleep else 0)
             opened = False
             if c.open_mode:
                 s = self.db.active_session(c.pc)
                 # A kid who is in keeps their own session (and their own time); the PC is already open.
                 if not s or s["ends"] <= now:
-                    c.session_id, _ = self.db.start_session(c.pc, REMOTE_KID, c.open_mode, c.minutes)
+                    c.session_id, _ = self.db.start_session(
+                        c.pc, REMOTE_KID, c.open_mode, c.minutes + (WAKE_SECONDS // 60 if c.asleep else 0))
                     opened = True
-            c.status, c.last_command, c.last_poll = ACTIVE, now, now
+            c.status, c.started, c.last_command, c.last_poll = ACTIVE, now, now, now
             self.cond.notify_all()
         # Telegram may be slow: don't hold up the chat or the PC.
         threading.Thread(target=self._announce, args=(c, who, opened), daemon=True).start()
 
     def _announce(self, c: Control, who: str, opened: bool) -> None:
         try:
-            self.hg.edit_all(c.messages, f"🕹 שליטה מרחוק במחשב '{c.pc}' ל-{c.minutes} דקות · אושר ע\"י {who}")
-            self.hg.notify(f"🕹 Claude שולט עכשיו במחשב '{c.pc}', עד {c.minutes} דקות"
+            self.hg.edit_all(c.messages, f"🕹 שליטה מרחוק ב-'{c.pc}' ל-{c.minutes} דקות · אושר ע\"י {who}")
+            self.hg.notify(f"🕹 Claude שולט עכשיו ב-'{c.pc}', עד {c.minutes} דקות"
                            + (f"\n💬 {c.why}" if c.why else "") + ("\n🛡️ מאחורי מסך הנעילה" if opened else ""),
                            [[{"text": "🛑 לעצור עכשיו", "callback_data": f"rc:stop:{c.id}"}]], chats=[self.hg.owner()])
         except Exception:
@@ -377,13 +419,16 @@ class RemoteControl:
         for c in list(self.controls.values()):
             if c.status == WAITING and now - c.created > APPROVE_WITHIN:
                 self._end(c, "לא אושר בזמן")
+            elif c.status == ACTIVE and c.asleep:
+                if now - c.started > WAKE_SECONDS:
+                    self._end(c, "הטאבלט לא התעורר")
             elif c.status == ACTIVE:
                 if now >= c.ends:
                     self._end(c, "נגמר הזמן")
                 elif now - c.last_command > IDLE_SECONDS:
                     self._end(c, "לא היו פעולות כמה דקות")
                 elif now - c.last_poll > SILENT_SECONDS:
-                    self._end(c, "המחשב הפסיק לענות")
+                    self._end(c, "המכשיר הפסיק לענות")
 
     def _end(self, c: Control, reason: str) -> None:
         with self.cond:
@@ -404,12 +449,12 @@ class RemoteControl:
     def _report(self, c: Control, reason: str, was_active: bool) -> None:
         try:
             if not was_active:
-                self.hg.edit_all(c.messages, f"🕹 שליטה מרחוק במחשב '{c.pc}': {reason}")
+                self.hg.edit_all(c.messages, f"🕹 שליטה מרחוק ב-'{c.pc}': {reason}")
                 return
             lines = [f"{time.strftime('%H:%M:%S', time.localtime(ts))} {line}" for ts, line in c.log
                      if not line.startswith(("screen", "wait", "move"))]
             more = f"\n(ועוד {len(lines) - 25} לפניהן)" if len(lines) > 25 else ""
-            self.hg.notify(f"🕹 השליטה מרחוק במחשב '{c.pc}' הסתיימה: {reason}\n"
+            self.hg.notify(f"🕹 השליטה מרחוק ב-'{c.pc}' הסתיימה: {reason}\n"
                            + (f"פעולות ({len(lines)}):\n" + "\n".join(lines[-25:]) + more if lines
                               else "לא בוצעו פעולות"), chats=[self.hg.owner()])
         except Exception:
@@ -457,12 +502,14 @@ class RemoteControl:
             if n <= c.poll_n:
                 return 409, b'{"error": "replayed"}', ""
             c.poll_n, c.last_poll = n, time.time()
+            if c.asleep:
+                self._woke(c)
             res = q.get("result")
             if isinstance(res, dict) and res.get("id") in c.waiting_for:
                 c.results[res.pop("id")] = res
                 self.cond.notify_all()
             if q.get("stop"):
-                self._end(c, "נעצר ליד המחשב")
+                self._end(c, "נעצר ליד המכשיר")
                 return answer({"over": True})
             until = time.time() + POLL_WAIT
             # Answer at once when the helper must start or stop blocking the physical input.
@@ -477,6 +524,14 @@ class RemoteControl:
             c.last_poll = time.time()
             # While the PC is open only for this control, whoever sits next to it can't use it.
             return answer({"block_input": self._opened(c), "command": c.queue.pop(0) if c.queue else None})
+
+    def _woke(self, c: Control) -> None:
+        """A tablet connected: only now does the time start to run."""
+        c.asleep = False
+        c.last_command = time.time()
+        c.ends = time.time() + c.minutes * 60
+        if c.session_id is not None:
+            self.db.x("UPDATE sessions SET ends=? WHERE id=? AND active=1", (c.ends, c.session_id))
 
     def _opened(self, c: Control) -> bool:
         s = self.db.active_session(c.pc)

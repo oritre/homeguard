@@ -51,6 +51,10 @@ class FilterVpn : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         instance = this
+        // After an update or a crash Android brings the VPN back first: the lock screen must not wait for its turn.
+        if (GuardService.instance == null && Prefs(this).configured) {
+            try { GuardService.start(this) } catch (e: Exception) { Log.w(TAG, "guard", e) }
+        }
         applyMode()
         return START_STICKY
     }

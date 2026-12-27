@@ -295,7 +295,7 @@ class LockScreen:
             for w in (self.note_frame, self.kids_frame, self.master_link, self.form, self.reason):
                 w.pack_forget()
             self.subtitle.config(text="ההורים עובדים עכשיו על המחשב מרחוק.\n"
-                                      "העכבר והמקלדת כאן לא פעילים. לעצירה: 3 פעמים Esc")
+                                      "העכבר והמקלדת כאן לא פעילים.")
         if ready != self.through:
             if ready:
                 self.through = let_through(self.root, True)

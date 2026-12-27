@@ -111,6 +111,25 @@ object AppControl {
         }
     }
 
+    /**
+     * An app that may hide windows drawn over it (the settings app does) also hides a regular lock screen.
+     * While locked, go to HomeGuard's own home screen when such an app is in front.
+     */
+    fun leaveHider(ctx: Context, front: String?) {
+        if (front == null || front == ctx.packageName) return
+        val asks = try {
+            ctx.packageManager.getPackageInfo(front, android.content.pm.PackageManager.GET_PERMISSIONS)
+                .requestedPermissions ?: emptyArray()
+        } catch (_: Exception) { return }
+        if (asks.none { it == "android.permission.HIDE_OVERLAY_WINDOWS" ||
+                it == "android.permission.HIDE_NON_SYSTEM_OVERLAY_WINDOWS" }) return
+        try {
+            ctx.startActivity(Intent(ctx, HomeGate::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+            Log.w(TAG, "leave $front", e)
+        }
+    }
+
     /** Make [HomeGate] the home screen for good, so the phone starts into HomeGuard. */
     fun claimHome(ctx: Context) {
         val f = IntentFilter(Intent.ACTION_MAIN).apply {

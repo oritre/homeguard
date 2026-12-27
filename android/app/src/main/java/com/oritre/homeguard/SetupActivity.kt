@@ -125,6 +125,14 @@ class SetupActivity : Activity() {
         box.addView(button((if (usageOk) "✅ " else "5. ") + "גישה לנתוני שימוש (לדעת אם משתמשים כשנעול)") {
             try { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) } catch (_: Exception) {}
         })
+        val remoteOk = RemoteService.enabled(this)
+        box.addView(button((if (remoteOk) "✅ " else "6. ") + "שליטה מרחוק (נגישות)") {
+            try { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } catch (_: Exception) {}
+        })
+        if (!remoteOk) {
+            box.addView(label("להפעיל שם את 'HomeGuard: שליטה מרחוק'. אם זה אפור: הגדרות > אפליקציות > HomeGuard > " +
+                "שלוש הנקודות למעלה > 'אישור הגדרות מוגבלות', ואז לנסות שוב."))
+        }
         box.addView(label(AdminReceiver.harden(this)))
 
         box.addView(button("💾 שמירה והפעלה") {

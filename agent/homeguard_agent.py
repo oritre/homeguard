@@ -102,6 +102,7 @@ class Agent:
         self.unhardened: set[str] = set()
         self.console_since = 0.0  # when whoever is at the screen signed in (user_since also moves on logoff)
         self.helper = None          # the running remote-control helper (winctl.Running)
+        self.helper_ended = 0.0     # since when its control is over
         self.helper_control = ""    # which control it was started for
         self.helper_secret = ""     # proves a local report comes from the helper
         self.helper_blocking = 0.0  # when it last said the physical mouse and keyboard are blocked
@@ -476,8 +477,13 @@ class Agent:
         """Keep the helper running in the session at the screen while a control is approved, and only then."""
         control = self.remote_control()
         sid, _ = winctl.console_session()
-        if self.helper and (not self.helper.alive() or self.helper_control != control
-                            or self.helper.session_id != sid):
+        if not self.helper or self.helper_control == control:
+            self.helper_ended = 0.0
+        elif not self.helper_ended:
+            self.helper_ended = time.time()
+        # When its control is over the helper leaves by itself, after the lock screen has closed again.
+        if self.helper and (not self.helper.alive() or self.helper.session_id != sid
+                            or (self.helper_ended and time.time() - self.helper_ended > 8)):
             if self.helper.finished():
                 self.helper_stop = self.helper_control  # the server's state here is a few seconds behind
             self.helper.end()
@@ -511,7 +517,7 @@ class Agent:
         """A session opened for a remote control stays covered by the lock screen. `ready`: the physical mouse
         and keyboard are blocked, so the lock screen may let the helper's clicks through to what's behind it."""
         if session and session.get("covered"):
-            return {**session, "ready": time.time() - self.helper_blocking < 4}
+            return {**session, "ready": time.time() - self.helper_blocking < 4 and not self.helper_ended}
         return session
 
     def network_watch(self) -> None:

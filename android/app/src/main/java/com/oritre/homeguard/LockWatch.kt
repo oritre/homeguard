@@ -104,6 +104,23 @@ object LockWatch {
         if (r != null && !r.has("error")) pending = null
     }
 
+    /** The app in front now, or null when we can't tell. */
+    fun front(ctx: Context): String? {
+        if (!usageAllowed(ctx)) return null
+        val now = System.currentTimeMillis()
+        val events = try {
+            ctx.getSystemService(UsageStatsManager::class.java).queryEvents(now - 6 * 60 * 60_000L, now)
+        } catch (_: Exception) { return null } ?: return null
+        val e = UsageEvents.Event()
+        var pkg: String? = null
+        while (events.hasNextEvent()) {
+            events.getNextEvent(e)
+            @Suppress("DEPRECATION")
+            if (e.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND) pkg = e.packageName
+        }
+        return pkg
+    }
+
     /**
      * Milliseconds in front per app between [from] and [to], without HomeGuard, launchers and calls.
      * An app already open at [from] counts from [from].

@@ -416,6 +416,65 @@ class Channel(Base):
             self.assertEqual(code, 400)
 
 
+class SleepingTablet(Base):
+    """An Android device with its screen off: Android lets it look for a control only once in a while."""
+    def setUp(self):
+        super().setUp()
+        self.hg.state("pc1", "android")
+        self.db.x("UPDATE pcs SET last_seen=? WHERE name='pc1'", (time.time() - 600,))
+
+    def test_waits_for_it_and_then_gives_the_whole_time(self):
+        c = self.start(open="allowlist", minutes=5)
+        st = self.chat(op="status")
+        self.assertFalse(st["pc_connected"])
+        self.assertIn("message", st)
+        for f in ("started", "last_command", "last_poll"):
+            setattr(c, f, time.time() - 700)
+        self.assertEqual(self.chat(op="status")["status"], "active")
+        self.helper()
+        deadline = time.time() + 5
+        while c.asleep and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(c.asleep)
+        self.assertAlmostEqual(c.ends, time.time() + 300, delta=10)
+        s = self.session()
+        self.assertTrue(s["covered"])
+        self.assertAlmostEqual(s["remaining"], 300, delta=10)
+
+    def test_the_line_wakes_it(self):
+        got = []
+        threading.Thread(target=self.hg.remote.wake_line, args=("pc1", got.append), daemon=True).start()
+        time.sleep(0.3)
+        self.assertEqual(got, [b"hello\n"])
+        t = time.time()
+        c = self.start(open="allowlist")
+        while b"wake\n" not in got and time.time() - t < 3:
+            time.sleep(0.02)
+        self.assertEqual(got, [b"hello\n", b"wake\n"])
+        self.assertLess(time.time() - t, 1)
+        newer = []
+        with self.hg.remote.cond:
+            self.hg.remote._woke(c)
+        threading.Thread(target=self.hg.remote.wake_line, args=("pc1", newer.append), daemon=True).start()
+        time.sleep(0.3)
+        self.assertEqual(newer, [b"hello\n"])  # awake: nothing to call for
+
+    def test_never_woke_up(self):
+        c = self.start(open="allowlist")
+        c.started -= rc.WAKE_SECONDS + 1
+        self.assertEqual(self.chat(op="status")["status"], "ended")
+        self.assertIsNone(self.session())
+
+    def test_off_for_long(self):
+        self.db.x("UPDATE pcs SET last_seen=? WHERE name='pc1'", (time.time() - rc.WAKE_SECONDS - 60,))
+        self.assertFalse(self.chat(op="start")["ok"])
+
+    def test_stop_before_it_woke_up(self):
+        self.start(open="full")
+        self.assertTrue(self.chat(op="stop")["stopped"])
+        self.assertIsNone(self.session())
+
+
 class AgentSide(unittest.TestCase):
     def setUp(self):
         self.agent = homeguard_agent.Agent(dict(homeguard_agent.DEFAULT_CONFIG, pc_name="pc1"))
@@ -449,6 +508,9 @@ class AgentSide(unittest.TestCase):
         self.assertEqual(len(self.launched), 1)
         self.assertIn("--control=c1", self.launched[0][1])
         self.state()
+        self.agent.remote_step()
+        self.launched[0][2].end.assert_not_called()  # a few seconds to leave after the lock screen has closed
+        self.agent.helper_ended -= 9
         self.agent.remote_step()
         self.launched[0][2].end.assert_called_once()
         self.assertIsNone(self.agent.helper)
@@ -484,6 +546,10 @@ class AgentSide(unittest.TestCase):
         self.state(remote="c1")
         self.agent.remote_step()
         self.agent.state_time -= 61
+        self.agent.remote_step()
+        self.agent.helper_report({"secret": self.agent.helper_secret, "blocking": True})
+        self.assertFalse(self.agent.for_lock_screen({"covered": True})["ready"])  # a real lock at once
+        self.agent.helper_ended -= 9
         self.agent.remote_step()
         self.assertIsNone(self.agent.helper)
 

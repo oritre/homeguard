@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="remote_service_name">HomeGuard: שליטה מרחוק</string>
+    <string name="remote_service_description">מאפשר להורים לשלוט במכשיר מרחוק: לראות מה כתוב על המסך, ללחוץ, להקליד ולפתוח אפליקציות. פועל רק בזמן ששליטה שההורים אישרו פעילה. בלי ההרשאה הזאת, הנעילה והזמנים ממשיכים לעבוד כרגיל.</string>
+</resources>

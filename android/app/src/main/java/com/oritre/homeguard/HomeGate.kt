@@ -53,7 +53,8 @@ class HomeGate : Activity() {
 
     private fun locked(): Boolean {
         val svc = GuardService.instance ?: return true
-        return svc.vpnRevoked || svc.session() == null
+        return svc.vpnRevoked || svc.session() == null ||
+            (svc.covered() && RemoteService.instance?.coverShown != true)
     }
 
     private fun forward() {
