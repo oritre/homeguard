@@ -426,6 +426,8 @@ MENU = [
     {"command": "learn", "description": "סיכום הלמידה של הילדים ויעדים"},
     {"command": "help", "description": "עזרה"},
 ]
+# The other parent answers requests with the buttons, and can lock.
+LOCK_MENU = [{"command": "lock", "description": "נעילת מחשב"}]
 
 
 # ------------------------------------------------------------------------- Core
@@ -471,12 +473,21 @@ class HomeGuard:
                       (chat, res["message_id"], time.time(), text, json.dumps(inline) if inline else None))
         return res["message_id"]
 
-    def edit_all(self, messages: list, text: str) -> None:
+    def edit_all(self, messages: list, text: str, keyboard=None) -> None:
         if not self.tg:
             return
+        markup = {"inline_keyboard": keyboard} if keyboard else None
         for chat, mid in messages:
-            self.tg.call("editMessageText", chat_id=chat, message_id=mid, text=text)
-            self.db.x("UPDATE messages SET text=?, markup=NULL WHERE chat=? AND mid=?", (text, chat, mid))
+            self.tg.call("editMessageText", chat_id=chat, message_id=mid, text=text,
+                         **({"reply_markup": markup} if markup else {}))
+            self.db.x("UPDATE messages SET text=?, markup=? WHERE chat=? AND mid=?",
+                      (text, json.dumps(markup) if markup else None, chat, mid))
+
+    def remember_markup(self, chat: int, mid: int, markup: dict) -> None:
+        """Keep the message log's buttons up to date: the deletion check sets them back on the message,
+        so an old copy would wipe the buttons that are there now."""
+        self.db.x("UPDATE messages SET markup=? WHERE chat=? AND mid=?",
+                  (json.dumps(markup) if markup.get("inline_keyboard") else None, chat, mid))
 
     def delete_all(self, messages: list) -> None:
         """Remove the bot's messages from the parents' chats (and from the history, so the deletion
@@ -632,6 +643,8 @@ class HomeGuard:
             kb.append([{"text": f"⏱ זמן אחר {MODE_SHORT[mode]}", "callback_data": f"cu:{rid}:{mode}"}
                        for mode in modes])
             kb.append([{"text": "❌ לא עכשיו", "callback_data": f"dn:{rid}"}])
+            if session_id:  # already in, asking for something else
+                kb.append(self.lock_row(session_id))
             text = (head + (f"\n💬 {note}" if note else "") + "\n" +
                     " · ".join(f"{MODE_SHORT[m]} {MODE_NAMES[m]}" for m in modes) + " · ♾️ ללא הגבלת זמן")
             return text, kb
@@ -845,7 +858,8 @@ class HomeGuard:
                         (pc, s["kid"], time.time(), s["id"]))
         left = max(0, int((s["ends"] - time.time()) // 60))
         kb = [[{"text": f"+{fmt_min(m)}", "callback_data": f"ex:{rid}:{m}"} for m in self.cfg["extend_options"]],
-              [{"text": "⏱ זמן אחר", "callback_data": f"cx:{rid}"}, {"text": "❌ לא", "callback_data": f"dn:{rid}"}]]
+              [{"text": "⏱ זמן אחר", "callback_data": f"cx:{rid}"}, {"text": "❌ לא", "callback_data": f"dn:{rid}"}],
+              self.lock_row(s["id"])]
         msgs = self.notify(f"⏳ {self.db.kid_display(s['kid'])} מבקש/ת עוד זמן במחשב '{pc}' (נשארו {left} דק')", kb)
         self.db.x("UPDATE requests SET messages=? WHERE id=?", (json.dumps(msgs), rid))
         return {"ok": True}
@@ -937,7 +951,8 @@ class HomeGuard:
             sid, ends = self.db.start_session(r["pc"], r["kid"], mode, minutes)
             self.db.x("UPDATE requests SET status='approved', decided_by=?, session_id=? WHERE id=?", (who, sid, rid))
             length = "ללא הגבלת זמן" if minutes <= 0 else f"ל{fmt_min(minutes)}, עד {hhmm(ends)}"
-            self.edit_all(msgs, f"✅ {display} ({r['pc']}): {MODES[mode]} {length} · אושר ע\"י {who}")
+            self.edit_all(msgs, f"✅ {display} ({r['pc']}): {MODES[mode]} {length} · אושר ע\"י {who}",
+                          [self.lock_row(sid)])
             return "אושר"
         if kind == "st":
             if parts[2] == "s":
@@ -965,7 +980,8 @@ class HomeGuard:
             new_end = max(s[0]["ends"], time.time()) + minutes * 60
             self.db.set_session_end(s[0]["id"], new_end)
             self.db.x("UPDATE requests SET status='approved', decided_by=? WHERE id=?", (who, rid))
-            self.edit_all(msgs, f"⏳ {display} ({r['pc']}): +{fmt_min(minutes)}, {until(new_end)} · {who}")
+            self.edit_all(msgs, f"⏳ {display} ({r['pc']}): +{fmt_min(minutes)}, {until(new_end)} · {who}",
+                          [self.lock_row(s[0]["id"])])
             return "הוארך"
         return "?"
 
@@ -973,6 +989,94 @@ class HomeGuard:
         s = self.db.active_session(pc)
         self.db.end_sessions(pc)
         return bool(s)
+
+    # ---- locking from the bot: every parent can, not only the main one
+    @staticmethod
+    def lock_row(sid: int) -> list:
+        """The lock button under a message about a kid's session."""
+        return [{"text": "🔒 לנעול עכשיו", "callback_data": f"lo:{sid}"}]
+
+    def open_sessions(self) -> list:
+        now = time.time()
+        return [s for p in self.db.q("SELECT name FROM pcs ORDER BY name")
+                if (s := self.db.active_session(p["name"])) and s["ends"] > now]
+
+    def lock_by_parent(self, pc: str, who: str, chat: int) -> bool:
+        """Lock, close the kid's requests that were about this time, and tell the other parent."""
+        s = self.db.active_session(pc)
+        if not self.lock(pc):
+            return False
+        display = self.db.kid_display(s["kid"]) if s else ""
+        text = f"🔒 {display + ' ' if display else ''}({pc}): ננעל ע\"י {who}"
+        if s:
+            for r in self.db.q("SELECT * FROM requests WHERE session_id=? AND status='pending' "
+                               "AND kind IN ('extend', 'login')", (s["id"],)):
+                self.db.x("UPDATE requests SET status='cancelled', decided_by=?, decided_at=? WHERE id=?",
+                          (who, time.time(), r["id"]))
+                self.edit_all(json.loads(r["messages"]), text)
+        others = [c for c in self.parents if c != chat]
+        if others:
+            self.notify(text, chats=others)
+        return True
+
+    def lock_session(self, sid: int, who: str, chat: int) -> str:
+        """A lock button on a message about one session. An old message must not lock another kid's time."""
+        rows = self.db.q("SELECT * FROM sessions WHERE id=?", (sid,))
+        now_open = self.db.active_session(rows[0]["pc"]) if rows else None
+        if not now_open or now_open["ends"] <= time.time():
+            return "כבר נעול"
+        if now_open["kid"] != rows[0]["kid"]:
+            return f"הזמן הזה כבר נגמר. עכשיו פתוח ל{self.db.kid_display(now_open['kid'])}, לנעילה: /lock"
+        pc = rows[0]["pc"]
+        return f"🔒 {pc} ננעל" if self.lock_by_parent(pc, who, chat) else "כבר נעול"
+
+    def lock_tap(self, cq: dict, chat: int, who: str, data: str) -> str:
+        """lv: the lock screen · lw:<session>: lock from it · la: lock everything · lo:<session>: lock from
+        a message about that session."""
+        msg = cq.get("message")
+        kind, _, arg = data.partition(":")
+        answer = ""
+        if kind == "la":
+            locked = [s["pc"] for s in self.open_sessions() if self.lock_by_parent(s["pc"], who, chat)]
+            answer = "🔒 ננעל: " + ", ".join(locked) if locked else "לא היה מכשיר פתוח"
+        elif kind in ("lw", "lo"):
+            answer = self.lock_session(int(arg), who, chat)
+        if kind != "lo":
+            self.lock_screen(chat, msg)
+            return answer
+        # The message stays, without the lock button. (A request closed by the lock was already edited.)
+        if self.tg and msg and msg.get("text") and not self.db.q(
+                "SELECT 1 FROM messages WHERE chat=? AND mid=? AND text LIKE '🔒%'", (chat, msg["message_id"])):
+            kb = [[b for b in row if b.get("callback_data") != data]
+                  for row in msg.get("reply_markup", {}).get("inline_keyboard", [])]
+            text = msg["text"] + (f"\n🔒 ננעל ע\"י {who} ({hhmm(time.time())})" if answer.startswith("🔒") else "")
+            self.edit_all([[chat, msg["message_id"]]], text, [row for row in kb if row])
+        return answer
+
+    def lock_screen(self, chat: int, msg: dict | None = None) -> None:
+        """What is open now, with a lock button for each device."""
+        live = self.open_sessions()
+        kb = [[{"text": f"🔒 לנעול: {s['pc']} ({self.db.kid_display(s['kid'])})", "callback_data": f"lw:{s['id']}"}]
+              for s in live]
+        if len(live) > 1:
+            kb.append([{"text": "🔒 לנעול הכל", "callback_data": "la"}])
+        kb.append([{"text": "🔄 רענון", "callback_data": "lv"}])
+        if chat == self.owner():
+            kb.append(self.nav())
+        lines = [f"• {s['pc']}: {self.db.kid_display(s['kid'])}, {until(s['ends'])}" for s in live]
+        text = "🔒 נעילה\n" + ("פתוח עכשיו:\n" + "\n".join(lines) if live else "הכל נעול, אין מכשיר פתוח.")
+        self.show(chat, msg, text + "\n" + time.strftime("(%H:%M:%S)"), kb)
+
+    LOCK_KEY = "🔒 נעילה"
+
+    def lock_command(self, chat: int) -> None:
+        """The other parent's only command: the lock screen, plus a button under the typing box for it."""
+        if self.tg and self.db.setting(f"lock_kb:{chat}") != "1":
+            self.tg.call("sendMessage", chat_id=chat, text="🔒 הכפתור 'נעילה' למטה תמיד פותח את מסך הנעילה.",
+                         reply_markup={"keyboard": [[{"text": self.LOCK_KEY}]], "resize_keyboard": True,
+                                       "is_persistent": True})
+            self.db.set_setting(f"lock_kb:{chat}", "1")
+        self.lock_screen(chat)
 
     def lock_kid(self, username: str) -> list[str]:
         pcs = [s["pc"] for s in self.db.q("SELECT DISTINCT pc FROM sessions WHERE kid=? AND active=1",
@@ -1063,6 +1167,10 @@ class HomeGuard:
         if text == "🏠 תפריט":
             self.awaiting_time.pop(chat, None)
             cmd = "/menu"
+        elif text == self.LOCK_KEY:
+            self.awaiting_time.pop(chat, None)
+            self.lock_screen(chat)
+            return
         elif chat in self.awaiting_time and not text.startswith("/"):
             if self.awaiting_time[chat].startswith("m"):
                 self.menu_text_input(chat, text)
@@ -1088,7 +1196,9 @@ class HomeGuard:
             answer = self.ask_custom_time(chat, data)
         elif data.startswith("lk:"):
             pc = data[3:]
-            answer = "ננעל" if self.lock(pc) else "כבר נעול"
+            answer = "ננעל" if self.lock_by_parent(pc, who, chat) else "כבר נעול"
+        elif data in ("lv", "la") or data.startswith(("lw:", "lo:")):
+            answer = self.lock_tap(cq, chat, who, data)
         elif data.startswith("ai:"):
             rows = self.db.q("SELECT * FROM apps WHERE id=?", (int(data[3:]),))
             answer = f"{rows[0]['label']}: {self.APP_RULES[rows[0]['rule']]}" if rows else "לא נמצא"
@@ -1111,6 +1221,7 @@ class HomeGuard:
                else row for row in kb]
         self.tg.call("editMessageReplyMarkup", chat_id=msg["chat"]["id"], message_id=msg["message_id"],
                      reply_markup={"inline_keyboard": new})
+        self.remember_markup(msg["chat"]["id"], msg["message_id"], {"inline_keyboard": new})
 
     def remember_name(self, chat: int, name: str) -> None:
         if name and self.db.setting(f"name:{chat}") != name:
@@ -1145,17 +1256,19 @@ class HomeGuard:
         self.reply(chat, f"{result} ({fmt_min(minutes)})")
 
     def set_menus(self) -> None:
-        """Commands are for the main parent only: their chat gets the menu, everyone else none."""
+        """Commands are for the main parent only: their chat gets the menu, the other parent only the lock."""
         if not self.tg:
             return
         self.tg.call("setMyCommands", commands=[])
         for chat in self.parents:
-            self.tg.call("setMyCommands", commands=MENU if chat == self.owner() else [],
+            self.tg.call("setMyCommands", commands=MENU if chat == self.owner() else LOCK_MENU,
                          scope={"type": "chat", "chat_id": chat})
 
     def handle_command(self, chat: int, cmd: str, arg: str) -> None:
         if chat != self.owner() and not (cmd == "/owner" and not self.db.setting("owner_chat", "")):
-            return  # the other parent only answers requests with the buttons
+            if cmd in ("/start", "/menu", "/lock"):
+                self.lock_command(chat)
+            return  # besides locking, the other parent only answers requests with the buttons
         if cmd in ("/start", "/menu"):
             self.main_menu(chat)
         elif cmd == "/help":
@@ -1168,10 +1281,11 @@ class HomeGuard:
             self.reply(chat, self.status_text(), kb or None)
         elif cmd == "/lock":
             if arg and self.db.kid(arg):
-                locked = self.lock_kid(arg)
+                locked = [s["pc"] for s in self.open_sessions() if s["kid"] == arg.lower()
+                          and self.lock_by_parent(s["pc"], self.parent_name(chat), chat)]
             else:
                 pcs = [p["name"] for p in self.db.q("SELECT name FROM pcs")] if arg in ("", "all", "הכל") else [arg]
-                locked = [pc for pc in pcs if self.lock(pc)]
+                locked = [pc for pc in pcs if self.lock_by_parent(pc, self.parent_name(chat), chat)]
             self.reply(chat, "🔒 ננעל: " + ", ".join(locked) if locked else "לא היה מחשב פתוח.")
         elif cmd == "/extend":
             parts = arg.split()
@@ -1335,6 +1449,7 @@ class HomeGuard:
             res = self.tg.call_raw("editMessageText", chat_id=chat, message_id=msg["message_id"], text=text,
                                    reply_markup=markup)
             if res.get("ok") or "not modified" in str(res.get("description", "")).lower():
+                self.remember_markup(chat, msg["message_id"], markup)
                 return
         self.tg.call("sendMessage", chat_id=chat, text=text, reply_markup=markup)
 
@@ -1346,6 +1461,7 @@ class HomeGuard:
             self.db.set_setting(f"menu_kb:{chat}", "1")
         self.menu_state[chat] = {}
         kb = [[{"text": "▶️ לפתוח לילד", "callback_data": "m:g"}],
+              [{"text": "🔒 לנעול", "callback_data": "lv"}],
               [{"text": "📊 מצב, נעילה והארכה", "callback_data": "m:s"}],
               [{"text": "🌐 אתרים", "callback_data": "m:w"}, {"text": "📱 אפליקציות", "callback_data": "m:a"}],
               [{"text": "👧 ילדים", "callback_data": "m:k"}, {"text": "⚙️ הגדרות", "callback_data": "m:c"}],
@@ -1380,7 +1496,9 @@ class HomeGuard:
                 return self.menu_callback(chat, f"m:gt:{kinds.pop()}", msg, who)
             self.show(chat, msg, "▶️ לפתוח לילד · איזה מכשיר?",
                       [[{"text": "💻 מחשב", "callback_data": "m:gt:pc"},
-                        {"text": "📱 טאבלט", "callback_data": "m:gt:tab"}], self.nav()])
+                        {"text": "📱 טאבלט", "callback_data": "m:gt:tab"}],
+                       *([[{"text": "🔒 לנעול מכשיר פתוח", "callback_data": "lv"}]] if self.open_sessions() else []),
+                       self.nav()])
         elif step == "gt":
             devs = self.devices(arg)
             st.clear()
@@ -1391,19 +1509,29 @@ class HomeGuard:
                   for i, (name, _, on) in enumerate(devs)]
             self.show(chat, msg, "▶️ לפתוח לילד · איזה " + ("מחשב?" if arg == "pc" else "טאבלט?"),
                       kb + [self.nav("m:g")])
-        elif step == "gd":
+        elif step in ("gd", "gl"):  # gl: lock this device instead
             devs = st.get("devs", [])
             if not arg.isdigit() or int(arg) >= len(devs):
                 self.main_menu(chat, msg)
                 return "התפריט התחדש"
             st["pc"] = devs[int(arg)]
+            answer = ""
+            if step == "gl":
+                answer = f"🔒 {st['pc']} ננעל" if self.lock_by_parent(st["pc"], who, chat) else "כבר נעול"
             kids = self.db.q("SELECT username, display FROM kids WHERE role!='master' AND disabled=0 ORDER BY display")
             kb = [[{"text": k["display"], "callback_data": f"m:gk:{k['username']}"} for k in kids[i:i + 3]]
                   for i in range(0, len(kids), 3)]
             # Master accounts too: the device opens fully (no filtering, no app blocks), like a master sign-in.
             masters = self.db.q("SELECT username, display FROM kids WHERE role='master' AND disabled=0 ORDER BY display")
             kb += [[{"text": f"🔓 {k['display']} (מאסטר)", "callback_data": f"m:gk:{k['username']}"}] for k in masters]
-            self.show(chat, msg, f"▶️ {st['pc']} · לאיזה ילד?", kb + [self.nav("m:g")])
+            head = f"▶️ {st['pc']} · לאיזה ילד?"
+            live = next((s for s in self.open_sessions() if s["pc"] == st["pc"]), None)
+            if live:
+                head += f"\nפתוח עכשיו: {self.db.kid_display(live['kid'])}, {until(live['ends'])}"
+                kb.append([{"text": f"🔒 לנעול עכשיו ({self.db.kid_display(live['kid'])})",
+                            "callback_data": f"m:gl:{arg}"}])
+            self.show(chat, msg, head, kb + [self.nav("m:g")])
+            return answer
         elif step == "gk":
             if "pc" not in st or not self.db.kid(arg):
                 self.main_menu(chat, msg)
@@ -1452,13 +1580,13 @@ class HomeGuard:
                 return "התפריט התחדש"
             pc = devs[int(i)]
             if step == "sl":
-                answer = f"🔒 {pc} ננעל" if self.lock(pc) else "כבר נעול"
+                answer = f"🔒 {pc} ננעל" if self.lock_by_parent(pc, who, chat) else "כבר נעול"
             else:
                 answer = f"⏳ +{fmt_min(int(minutes))} ל{pc}" if self.extend(pc, int(minutes)) else "אין זמן פעיל"
             self.menu_status(chat, msg)
             return answer
         elif step == "sa":
-            locked = [p[0] for p in self.devices() if self.lock(p[0])]
+            locked = [p[0] for p in self.devices() if self.lock_by_parent(p[0], who, chat)]
             self.menu_status(chat, msg)
             return "🔒 ננעל: " + ", ".join(locked) if locked else "לא היה מכשיר פתוח"
         # -- sites
@@ -1546,20 +1674,19 @@ class HomeGuard:
             self.db.x("UPDATE requests SET status='approved', decided_by=?, decided_at=?, session_id=? WHERE id=?",
                       (who, time.time(), sid, r["id"]))
             self.edit_all(json.loads(r["messages"]), f"✅ {self.db.kid_display(r['kid'])} ({pc}): נפתח מהתפריט "
-                                                     f"ל{display} ע\"י {who}")
+                                                     f"ל{display} ע\"י {who}", [self.lock_row(sid)])
         length = "ללא הגבלת זמן" if minutes <= 0 else f"ל{fmt_min(minutes)}, עד {hhmm(ends)}"
         text = f"▶️ {display} ({pc}): {MODES[mode]} {length} · נפתח ע\"י {who} בלי בקשה"
         hint = ("\nבמחשב: {} נכנס/ת לחשבון שלו/ה ב-Windows והמסך נפתח לבד.".format(display)
                 if pc not in {d[0] for d in self.devices("tab")} else "")
-        self.show(chat, msg, f"✅ נפתח\n{text}{hint}",
-                  [[{"text": "🔒 לנעול", "callback_data": "m:s"}, {"text": "▶️ לפתוח עוד", "callback_data": "m:g"}],
-                   self.nav()])
+        kb = [self.lock_row(sid), [{"text": "▶️ לפתוח עוד", "callback_data": "m:g"}], self.nav()]
+        self.show(chat, msg, f"✅ נפתח\n{text}{hint}", kb)
         if msg:
-            self.db.x("INSERT OR REPLACE INTO messages (chat, mid, ts, text, markup) VALUES (?,?,?,?,NULL)",
-                      (chat, msg["message_id"], time.time(), text))
+            self.db.x("INSERT OR REPLACE INTO messages (chat, mid, ts, text, markup) VALUES (?,?,?,?,?)",
+                      (chat, msg["message_id"], time.time(), text, json.dumps({"inline_keyboard": kb})))
         others = [c for c in self.parents if c != chat]
         if others:
-            self.notify(text, chats=others)
+            self.notify(text, [self.lock_row(sid)], chats=others)
         self.menu_state[chat] = {}
         return "נפתח"
 
@@ -1585,8 +1712,9 @@ class HomeGuard:
         self.menu_state.setdefault(chat, {})["live"] = live
         kb = []
         for i, pc in enumerate(live):
-            kb.append([{"text": f"🔒 {pc}", "callback_data": f"m:sl:{i}"}] +
-                      [{"text": f"+{fmt_min(m)}", "callback_data": f"m:se:{i}-{m}"} for m in self.cfg["extend_options"]])
+            # The lock has its own row: next to the times, a phone cuts its text to almost nothing.
+            kb.append([{"text": f"🔒 לנעול: {pc}", "callback_data": f"m:sl:{i}"}])
+            kb.append([{"text": f"+{fmt_min(m)}", "callback_data": f"m:se:{i}-{m}"} for m in self.cfg["extend_options"]])
         if len(live) > 1:
             kb.append([{"text": "🔒 לנעול הכל", "callback_data": "m:sa"}])
         kb.append([{"text": "🔄 רענון", "callback_data": "m:s"}, {"text": "▶️ לפתוח לילד", "callback_data": "m:g"}])
@@ -1880,7 +2008,7 @@ class WebAdmin:
                 db.x("UPDATE requests SET status='approved', decided_by=?, session_id=? WHERE id=?", (self.WHO, sid, old["id"]))
                 hg.edit_all(json.loads(old["messages"]), f"✅ {kid['display']} ({pc}): טופל ב{self.WHO}")
             length = "ללא הגבלת זמן" if minutes <= 0 else f"ל{fmt_min(minutes)}, עד {hhmm(ends)}"
-            hg.notify(f"✅ {kid['display']} ({pc}): {MODES[mode]} {length} · נפתח ב{self.WHO}")
+            hg.notify(f"✅ {kid['display']} ({pc}): {MODES[mode]} {length} · נפתח ב{self.WHO}", [hg.lock_row(sid)])
             return {"ok": True, "message": f"נפתח ל{kid['display']}: {MODES[mode]} {length}"}
         if a == "decide":
             rows = db.q("SELECT * FROM requests WHERE id=?", (int(body.get("id", 0) or 0),))
@@ -2008,6 +2136,7 @@ HELP = """🛡️ HomeGuard – הכי פשוט: /menu או הכפתור "🏠 �
 אפשר גם בפקודות:
 /status – מי מחובר ולכמה זמן
 /lock <מחשב> – לנעול עכשיו (בלי שם = כל המחשבים)
+🔒 כפתור נעילה יש בתפריט, ב"לפתוח לילד", במצב ובהודעות על זמן פתוח. ההורה השני יכול/ה לנעול גם כן (/lock)
 /extend <מחשב> <דקות> – להוסיף זמן
 ✅ ברירת מחדל: כל האתרים חסומים, נכנסים רק לאתרים מאושרים
 /allow site.com – לאשר אתר תמיד
