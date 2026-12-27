@@ -4,3 +4,4 @@ __pycache__/
 config.json
 local-deploy/
 windows-shots/
+android-shots/

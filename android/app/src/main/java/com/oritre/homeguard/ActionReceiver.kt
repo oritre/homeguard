@@ -11,12 +11,19 @@ class ActionReceiver : BroadcastReceiver() {
         const val MORE = "com.oritre.homeguard.MORE"
         const val DONE = "com.oritre.homeguard.DONE"
         const val SITE = "com.oritre.homeguard.SITE"
+        const val LOOK = "com.oritre.homeguard.LOOK"
         const val KEY_SITE = "site"
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         val svc = GuardService.instance ?: return
         when (intent.action) {
+            LOOK -> {
+                // The device is asleep and may go back to it at any moment: hold it for one look.
+                val done = goAsync()
+                svc.wakeUpLater()
+                svc.background { try { svc.pollOnce() } finally { done.finish() } }
+            }
             MORE -> svc.askMore()
             DONE -> svc.done()
             SITE -> {

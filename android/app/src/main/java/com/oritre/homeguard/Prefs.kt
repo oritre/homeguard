@@ -60,6 +60,11 @@ class Prefs(context: Context) {
         get() = sp.getLong("session_ends", 0)
         set(v) = sp.edit().putLong("session_ends", v).apply()
 
+    /** This device's own key for remote control, handed out once by the server ([RemoteControl]). */
+    var remoteKey: String
+        get() = sp.getString("remote_key", "") ?: ""
+        set(v) = sp.edit().putString("remote_key", v).apply()
+
     val configured: Boolean
         get() = token.isNotEmpty() && deviceName.isNotEmpty() && (homeUrl.isNotEmpty() || remoteUrl.isNotEmpty())
 }
