@@ -115,6 +115,9 @@ def main():
     sdk = int(sh("getprop ro.build.version.sdk"))
     print("Android API", sdk, flush=True)
     adb("install", "-g", sys.argv[1])
+    # Before anything starts the app: it reads its settings once.
+    adb("shell", f"run-as {PKG} sh -c 'mkdir -p /data/user_de/0/{PKG}/shared_prefs && "
+                 f"cat > /data/user_de/0/{PKG}/shared_prefs/homeguard.xml'", data=PREFS.encode())
     for attempt in range(10):  # some system images add an account of their own just after the start
         out = sh(f"dpm set-device-owner {PKG}/.AdminReceiver 2>&1", check=False)
         if "Success" in out:
@@ -132,9 +135,6 @@ def main():
     for op in ("SYSTEM_ALERT_WINDOW", "ACTIVATE_VPN", "GET_USAGE_STATS"):
         sh(f"appops set {PKG} {op} allow")
     sh(f"dumpsys deviceidle whitelist +{PKG}")
-    adb("shell", f"run-as {PKG} sh -c 'mkdir -p /data/user_de/0/{PKG}/shared_prefs && "
-                 f"cat > /data/user_de/0/{PKG}/shared_prefs/homeguard.xml'", data=PREFS.encode())
-    sh(f"am force-stop {PKG}")  # it may already be running, with the empty settings from before
     sh("input keyevent WAKEUP; wm dismiss-keyguard")
     sh(f"am start -n {PKG}/.HomeGate")
     results, last_line = [], [""]
