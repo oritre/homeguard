@@ -181,8 +181,11 @@ def main():
 
     def behind_the_lock():
         start(open="full")
-        until("the lock screen to let through", lambda: lock_window()["through"], 30)
-        print("  ", lock_window())
+        t = time.time()
+        try:
+            until("the lock screen to let through", lambda: lock_window()["through"], 30)
+        finally:
+            print("  ", lock_window(), f"after {time.time() - t:.1f}s", do("screen", image=False).get("items"))
         assert lock_window() == {"visible": True, "through": True, "topmost": True, "hidden_from_capture": True}
         good(do("open", target="notepad"))
         until("notepad", lambda: "otepad" in do("screen", image=False).get("window", ""), 40)

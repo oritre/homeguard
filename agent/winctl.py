@@ -38,6 +38,7 @@ if IS_WIN:
     _wtsapi.WTSDisconnectSession.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL]
     _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
     _kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     _kernel32.CreateProcessW.argtypes = [
         wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL, wintypes.DWORD,
         ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_void_p, ctypes.c_void_p]
@@ -139,6 +140,9 @@ def my_session() -> int | None:
     return sid.value
 
 
+FINISHED = 7  # the helper's exit code when its control is over
+
+
 class Running:
     """A program started by launch_as_system."""
 
@@ -147,6 +151,10 @@ class Running:
 
     def alive(self) -> bool:
         return _kernel32.WaitForSingleObject(self.handle, 0) == 0x102  # WAIT_TIMEOUT
+
+    def finished(self) -> bool:
+        code = wintypes.DWORD()
+        return bool(_kernel32.GetExitCodeProcess(self.handle, ctypes.byref(code))) and code.value == FINISHED
 
     def end(self) -> None:
         _kernel32.TerminateProcess(self.handle, 1)

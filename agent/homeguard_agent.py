@@ -478,6 +478,8 @@ class Agent:
         sid, _ = winctl.console_session()
         if self.helper and (not self.helper.alive() or self.helper_control != control
                             or self.helper.session_id != sid):
+            if self.helper.finished():
+                self.helper_stop = self.helper_control  # the server's state here is a few seconds behind
             self.helper.end()
             self.helper, self.helper_blocking = None, 0.0
         if not control or self.helper or sid is None or control == self.helper_stop:

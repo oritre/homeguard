@@ -446,7 +446,9 @@ class RemoteControl:
                 self._end(c, "נעצר ליד המחשב")
                 return answer({"over": True})
             until = time.time() + POLL_WAIT
-            while c.status == ACTIVE and c.poll_n == n and not c.queue and time.time() < until:
+            # Answer at once when the helper must start or stop blocking the physical input.
+            while (c.status == ACTIVE and c.poll_n == n and not c.queue and time.time() < until
+                   and bool(q.get("blocking")) == self._opened(c)):
                 self.cond.wait(max(0.05, min(1.0, until - time.time())))
                 self._expire()
             if c.status != ACTIVE:

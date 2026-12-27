@@ -354,9 +354,10 @@ class Channel(Base):
         for how, blocked in (({}, False), ({"open": "full"}, True)):
             self.start(**how)
             h = self.helper()
-            h.guard = mock.Mock(block=None)
+            h.guard = mock.Mock(block=False)
             self.chat(op="do", action="key", keys="a")
             self.chat(op="do", action="key", keys="a")
+            time.sleep(0.3)
             self.assertEqual(h.guard.block, blocked)
             self.chat(op="stop")
 
@@ -399,6 +400,7 @@ class AgentSide(unittest.TestCase):
         def launch(sid, cmd, cwd):
             running = mock.Mock(session_id=sid)
             running.alive.return_value = True
+            running.finished.return_value = False
             self.launched.append((sid, cmd, running))
             return running
         self.console = (1, "noam")
@@ -438,6 +440,17 @@ class AgentSide(unittest.TestCase):
         self.state(remote="c1")
         self.agent.remote_step()
         self.launched[0][2].alive.return_value = False
+        self.agent.remote_step()
+        self.assertEqual(len(self.launched), 2)
+
+    def test_a_finished_helper_is_not_started_again(self):
+        self.state(remote="c1")
+        self.agent.remote_step()
+        self.launched[0][2].alive.return_value = False
+        self.launched[0][2].finished.return_value = True
+        self.agent.remote_step()
+        self.assertEqual(len(self.launched), 1)
+        self.state(remote="c2")  # a new control starts one
         self.agent.remote_step()
         self.assertEqual(len(self.launched), 2)
 

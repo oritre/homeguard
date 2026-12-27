@@ -288,30 +288,34 @@ BUTTONS = {"left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x002
 class InputGuard(threading.Thread):
     """While `block` is set, mouse and keyboard events from real devices go nowhere; events sent by software
     (this helper) pass. `working()` is measured, not assumed: Windows drops a hook that answers too slowly,
-    so every second a marked event must come through it."""
+    so every second a marked mouse event and a marked key must reach the hooks (which swallow them)."""
 
     def __init__(self, on_stop):
         super().__init__(daemon=True)
         self.block = False
         self.on_stop = on_stop
-        self.seen = 0.0
+        self.seen_mouse = self.seen_key = 0.0
         self.esc: list[float] = []
 
     def working(self) -> bool:
-        return self.block and time.time() - self.seen < 3
+        return self.block and time.time() - min(self.seen_mouse, self.seen_key) < 3
 
     def _mouse(self, code, wparam, lparam):
         if code == 0:
             e = ctypes.cast(lparam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
             if e.dwExtraInfo == PROBE:
-                self.seen = time.time()
-            elif self.block and not e.flags & 0x01:  # LLMHF_INJECTED
+                self.seen_mouse = time.time()
+                return 1
+            if self.block and not e.flags & 0x01:  # LLMHF_INJECTED
                 return 1
         return user32.CallNextHookEx(None, code, wparam, lparam)
 
     def _keyboard(self, code, wparam, lparam):
         if code == 0:
             e = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
+            if e.dwExtraInfo == PROBE:
+                self.seen_key = time.time()
+                return 1
             if self.block and not e.flags & 0x10:  # LLKHF_INJECTED
                 if e.vkCode == 0x1B and e.flags & 0x80:  # Esc released
                     now = time.time()
@@ -327,11 +331,15 @@ class InputGuard(threading.Thread):
         module = kernel32.GetModuleHandleW(None)
         hooks: list = []
         installed = last_probe = 0.0
+        was_working = False
         msg = wintypes.MSG()
         while True:
             try:
                 now = time.time()
-                if self.block and (not hooks or (now - self.seen > 3 and now - installed > 3)):
+                if self.working() != was_working:
+                    was_working = not was_working
+                    log.info("physical mouse and keyboard: %s", "blocked" if was_working else "not blocked")
+                if self.block and (not hooks or (not was_working and now - installed > 3)):
                     for h in hooks:
                         user32.UnhookWindowsHookEx(h)
                     hooks = [user32.SetWindowsHookExW(kind, proc, module, 0)
@@ -345,7 +353,9 @@ class InputGuard(threading.Thread):
                     hooks = []
                 if hooks and now - last_probe > 1:
                     last_probe = now
-                    user32.SendInput(1, ctypes.byref(mouse(0x0001, extra=PROBE)), ctypes.sizeof(INPUT))
+                    unused_key = INPUT(1, _INPUTUNION(ki=KEYBDINPUT(0xE8, 0, 0x0002, 0, PROBE)))
+                    move = INPUT(0, _INPUTUNION(mi=MOUSEINPUT(1, 0, 0, 0x0001, 0, PROBE)))
+                    user32.SendInput(2, (INPUT * 2)(move, unused_key), ctypes.sizeof(INPUT))
                 user32.MsgWaitForMultipleObjects(0, None, False, 200, 0x04FF)  # QS_ALLINPUT
                 while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 1):
                     pass
@@ -555,11 +565,13 @@ class Helper:
         self.over = True
         self.ask(stop=True)
 
-    def run(self) -> None:
+    def run(self) -> bool:
+        """True: the control is over. False: this helper can't go on, and the agent may start another."""
         last_ok = time.time()
         result = None
+        finished = False
         while not self.over and self.still_here():
-            res = self.ask(**({"result": result} if result else {}))
+            res = self.ask(blocking=bool(self.guard and self.guard.block), **({"result": result} if result else {}))
             if res is None:
                 if time.time() - last_ok > GIVE_UP:
                     log.warning("no valid answer from the server for %ds: quitting", GIVE_UP)
@@ -568,6 +580,7 @@ class Helper:
                 continue  # hand the same result in again
             last_ok, result = time.time(), None
             if res.get("over"):
+                finished = True
                 break
             if self.guard:
                 self.guard.block = bool(res.get("block_input"))
@@ -577,7 +590,9 @@ class Helper:
                 result = {**self.commands.run(cmd), "id": cmd["id"]}
                 log.info("%s: %s in %.1fs", cmd["action"], "ok" if result["ok"] else result["error"],
                          time.time() - started)
+        finished = finished or self.over
         self.over = True
+        return finished
 
 
 def main() -> None:
@@ -619,13 +634,14 @@ def main() -> None:
             time.sleep(1)
 
     threading.Thread(target=tell_agent, daemon=True).start()
+    finished = False
     try:
-        helper.run()
+        finished = helper.run()
     except Exception:
         log.exception("remote control failed")
-    log.info("remote control over")
+    log.info("remote control over" if finished else "helper out")
     logging.shutdown()
-    os._exit(0)  # don't wait for a stop() call still talking to the server
+    os._exit(winctl.FINISHED if finished else 1)  # don't wait for a stop() call still talking to the server
 
 
 if __name__ == "__main__":
