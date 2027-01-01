@@ -18,6 +18,12 @@ log = logging.getLogger("homeguard.dns")
 DEPENDENCIES = {
     "youtube.com": ["ytimg.com", "googlevideo.com", "ggpht.com", "youtube-nocookie.com", "youtubei.googleapis.com"],
     "google.com": ["gstatic.com", "googleapis.com", "googleusercontent.com", "google.co.il"],
+    # Gemini alone (site and Windows app): sign-in, its API, pictures and uploads. Not Google search, not YouTube
+    # and not all of googleapis.com, which the "google.com" line above would open.
+    "gemini.google.com": ["accounts.google.com", "apis.google.com", "ogs.google.com", "clients6.google.com",
+                          "lh3.google.com", "gstatic.com", "googleusercontent.com", "www.googleapis.com",
+                          "oauth2.googleapis.com", "fonts.googleapis.com", "waa-pa.googleapis.com",
+                          "content-push.googleapis.com"],
     "wikipedia.org": ["wikimedia.org"],
     "khanacademy.org": ["kastatic.org", "kasandbox.org"],
     "scratch.mit.edu": ["scratch.org"],
@@ -74,8 +80,10 @@ def block_dependencies(block) -> list[str]:
 def expand_allowlist(allow: list[str]) -> list[str]:
     out = list(allow) + ESSENTIAL
     for d in allow:
+        # The closest entry only: gemini.google.com brings its own list, not everything google.com needs.
+        own = max((b for b in DEPENDENCIES if d == b or d.endswith("." + b)), key=len, default=None)
         for base, deps in DEPENDENCIES.items():
-            if d == base or d.endswith("." + base) or base.endswith("." + d):
+            if base == own or base.endswith("." + d):
                 out.extend(deps)
     return out
 
