@@ -5,6 +5,11 @@ object Policy {
     private val DEPENDENCIES = mapOf(
         "youtube.com" to listOf("ytimg.com", "googlevideo.com", "ggpht.com", "youtube-nocookie.com", "youtubei.googleapis.com"),
         "google.com" to listOf("gstatic.com", "googleapis.com", "googleusercontent.com", "google.co.il"),
+        // Gemini alone: not Google search, not YouTube and not all of googleapis.com (see dnsfilter.py)
+        "gemini.google.com" to listOf("accounts.google.com", "apis.google.com", "ogs.google.com", "clients6.google.com",
+            "lh3.google.com", "gstatic.com", "googleusercontent.com", "www.googleapis.com",
+            "oauth2.googleapis.com", "fonts.googleapis.com", "waa-pa.googleapis.com",
+            "content-push.googleapis.com"),
         "wikipedia.org" to listOf("wikimedia.org"),
         "khanacademy.org" to listOf("kastatic.org", "kasandbox.org"),
         "scratch.mit.edu" to listOf("scratch.org"),
@@ -56,8 +61,10 @@ object Policy {
     fun expand(allow: List<String>): List<String> {
         val out = allow.toMutableList()
         out += ESSENTIAL
-        for (d in allow) for ((base, deps) in DEPENDENCIES) {
-            if (d == base || d.endsWith(".$base") || base.endsWith(".$d")) out += deps
+        for (d in allow) {
+            // The closest entry only: gemini.google.com brings its own list, not everything google.com needs.
+            val own = DEPENDENCIES.keys.filter { d == it || d.endsWith(".$it") }.maxByOrNull { it.length }
+            for ((base, deps) in DEPENDENCIES) if (base == own || base.endsWith(".$d")) out += deps
         }
         return out
     }

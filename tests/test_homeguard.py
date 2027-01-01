@@ -671,6 +671,21 @@ class DnsTest(unittest.TestCase):
         # an always entry at least as specific as the service still wins
         self.assertTrue(dnsfilter.is_allowed("i.ytimg.com", "full", [], block, ["ytimg.com"]))
 
+    def test_gemini_opens_without_the_rest_of_google(self):
+        allow, block = ["gemini.google.com"], ["youtube.com"]
+        for d in ("gemini.google.com", "accounts.google.com", "waa-pa.clients6.google.com", "push.clients6.google.com",
+                  "lh3.googleusercontent.com", "www.gstatic.com", "oauth2.googleapis.com"):
+            self.assertTrue(dnsfilter.is_allowed(d, "allowlist", allow, block), d)
+            self.assertFalse(dnsfilter.is_allowed(d, "allowlist", [], block), d)
+            self.assertFalse(dnsfilter.is_allowed(d, "offline", allow, block), d)
+        for d in ("www.google.com", "google.co.il", "www.google.co.il", "play.google.com", "drive.google.com",
+                  "storage.googleapis.com", "youtubei.googleapis.com", "www.youtube.com", "i.ytimg.com"):
+            self.assertFalse(dnsfilter.is_allowed(d, "allowlist", allow, block), d)
+        # other Google sites, and google.com itself, keep what they had
+        for a in ("docs.google.com", "google.com"):
+            self.assertTrue(dnsfilter.is_allowed("storage.googleapis.com", "allowlist", [a], block), a)
+        self.assertTrue(dnsfilter.is_allowed("upload.wikimedia.org", "allowlist", ["he.wikipedia.org"], block))
+
     def test_update_hosts_resolve_when_offline_only(self):
         self.assertTrue(dnsfilter.is_allowed("api.github.com", "offline", [], []))
         self.assertTrue(dnsfilter.is_allowed("codeload.github.com.", "offline", [], []))
